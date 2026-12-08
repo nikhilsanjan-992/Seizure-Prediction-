@@ -46,13 +46,11 @@ dist/
 Thumbs.db
 
 # Data / large files
-*.edf
 *.h5
 *.hdf5
 *.pkl
 *.npy
 *.npz
-data/raw/
 data/processed/
 
 # Model weights
