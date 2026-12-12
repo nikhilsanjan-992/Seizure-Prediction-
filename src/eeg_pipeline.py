@@ -1,34 +1,60 @@
+
 """NeuroSelect EEG inspection pipeline.
 
 Phase 2: connect to real EDF EEG datasets and inspect them reliably.
 
-This module ONLY discovers, loads (metadata-light), normalizes channel
-names, checks pipeline compatibility, and optionally plots short EEG
-windows. It never trains models and never fabricates data.
+This module discovers EDF files, loads recording metadata, inspects EEG
+channels, checks montage compatibility, and optionally plots short EEG
+segments. It does not train models or fabricate data.
+
+CHB-MIT recordings use bipolar derivations. These must not be confused
+with individual monopolar 10-20 electrode labels.
 """
 
 from __future__ import annotations
 
 import logging
-import sys
+import re
 from pathlib import Path
 
-try:
-    from config import PROCESSED_DATA_DIR, PLOTS_DIR, RAW_DATA_DIR
-except ImportError:  # pragma: no cover - fallback when src/ is not on sys.path
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from config import PROCESSED_DATA_DIR, PLOTS_DIR, RAW_DATA_DIR  # noqa: F401
-
 import mne
-import numpy as np  # noqa: F401  (kept for future preprocessing steps)
+import numpy as np
+
+from config import PROCESSED_DATA_DIR, PLOTS_DIR, RAW_DATA_DIR
 
 logger = logging.getLogger(__name__)
 
 EDF_SUFFIXES = (".edf", ".edf.gz")
 
-# Reference montage planned for the 22-channel comparison experiment.
-# Used only for compatibility reporting; NO final electrode selection
-# is performed in this phase.
+# The 22 planned CHB-MIT bipolar derivations.
+# T8-P8-0 / T8-P8-1 are treated as variants of the same derivation.
+PLANNED_BIPOLAR_DERIVATIONS = (
+    "FP1-F7",
+    "F7-T7",
+    "T7-P7",
+    "P7-O1",
+    "FP1-F3",
+    "F3-C3",
+    "C3-P3",
+    "P3-O1",
+    "FP2-F4",
+    "F4-C4",
+    "C4-P4",
+    "P4-O2",
+    "FP2-F8",
+    "F8-T8",
+    "T8-P8",
+    "P8-O2",
+    "FZ-CZ",
+    "CZ-PZ",
+    "P7-T7",
+    "T7-FT9",
+    "FT9-FT10",
+    "FT10-T8",
+)
+
+# Individual 10-20 labels are retained for identifying monopolar channels.
+# They are NOT equivalent to the bipolar derivations above.
 PLANNED_REFERENCE_CHANNELS = (
     "FP1", "FP2", "F3", "F4", "C3", "C4", "P3", "P4", "O1", "O2",
     "F7", "F8", "T3", "T4", "T5", "T6", "FZ", "CZ", "PZ", "FPZ",
@@ -37,240 +63,377 @@ PLANNED_REFERENCE_CHANNELS = (
 
 
 def discover_edf_files(root: str | Path | None = None) -> list[Path]:
-    """Recursively find EDF / EDF+GZ files under a root directory.
-
-    If ``root`` is None, ``config.RAW_DATA_DIR`` is used.
-    """
+    """Recursively discover EDF and EDF.GZ files."""
     if root is None:
         root = RAW_DATA_DIR
+
     root = Path(root)
+
     if not root.is_dir():
         logger.warning("Data root does not exist: %s", root)
         return []
+
     return sorted(
-        p for p in root.rglob("*")
-        if p.is_file() and p.name.lower().endswith(EDF_SUFFIXES)
+        path for path in root.rglob("*")
+        if path.is_file() and path.name.lower().endswith(EDF_SUFFIXES)
     )
 
 
 def load_edf(path: str | Path, preload: bool = False):
-    """Load an EDF/EDF+GZ file with MNE, memory-light by default."""
+    """Load an EDF file using MNE. Metadata-only loading is the default."""
     path = Path(path)
+
     if not path.is_file():
         raise FileNotFoundError(f"EDF file not found: {path}")
+
     logger.info("Loading EDF (preload=%s): %s", preload, path.name)
-    return mne.io.read_raw_edf(path, preload=preload, verbose="ERROR")
+
+    return mne.io.read_raw_edf(
+        path,
+        preload=preload,
+        verbose="ERROR",
+    )
 
 
 def _format_timedelta(seconds: float) -> str:
     seconds = float(seconds)
+
     if seconds < 60:
         return f"{seconds:.2f} seconds"
+
     minutes = int(seconds // 60)
-    rem = seconds - minutes * 60
-    return f"{minutes} min {rem:.1f} s ({seconds:.2f} s total)"
+    remainder = seconds - minutes * 60
+
+    return (
+        f"{minutes} min {remainder:.1f} s "
+        f"({seconds:.2f} s total)"
+    )
 
 
 def get_channel_names(raw) -> list[str]:
-    """Return the original channel names exactly as stored in the file."""
+    """Return original channel names without modifying them."""
     return list(raw.ch_names)
 
 
+def get_eeg_channel_names(raw) -> list[str]:
+    """Return names of channels identified by MNE as EEG."""
+    types = raw.get_channel_types()
+
+    return [
+        name
+        for name, channel_type in zip(raw.ch_names, types)
+        if channel_type.lower() == "eeg"
+    ]
+
+
 def get_sampling_frequency(raw) -> float:
+    """Return the recording sampling frequency in Hz."""
     return float(raw.info["sfreq"])
 
 
 def get_duration(raw) -> float:
-    """Recording duration in seconds."""
+    """Return recording duration in seconds."""
     sfreq = get_sampling_frequency(raw)
-    return float(raw.n_times) / float(sfreq)
+
+    if sfreq <= 0:
+        return 0.0
+
+    return float(raw.n_times) / sfreq
 
 
 def get_number_of_channels(raw) -> int:
     return len(raw.ch_names)
 
 
-def get_annotations(raw, max_items: int = 50):
-    """Return a summary list of annotations.
+def get_annotations(raw, max_items: int = 50) -> list[dict]:
+    """Return a limited summary of EDF annotations."""
+    if max_items < 0:
+        raise ValueError("max_items cannot be negative.")
 
-    Each item is a dict with onset, duration, description and a channel
-    list (typically empty for EDF annotations).
-    """
-    ann = raw.annotations
-    out = []
-    for item in range(min(len(ann), max_items)):
-        onset = float(ann.onset[item])
-        duration = float(ann.duration[item])
-        out.append(
-            {
-                "onset": onset,
-                "duration": duration,
-                "description": str(ann.description[item]),
-                "channels": list(ann.ch_names[item]),
-            }
-        )
-    return out
+    annotations = raw.annotations
+    output = []
+
+    for index in range(min(len(annotations), max_items)):
+        output.append({
+            "onset": float(annotations.onset[index]),
+            "duration": float(annotations.duration[index]),
+            "description": str(annotations.description[index]),
+            "channels": list(annotations.ch_names[index]),
+        })
+
+    return output
 
 
 def get_measurement_date(raw):
-    """Return the measurement date if present, otherwise None."""
+    """Return measurement date without timezone information, if available."""
     date = raw.info.get("meas_date")
+
     if date is None:
         return None
+
     try:
         return date.replace(tzinfo=None)
-    except Exception:
+    except (AttributeError, TypeError):
         return date
 
 
 def get_channel_types(raw) -> dict[str, str]:
-    """Return a mapping of channel name -> channel type."""
-    return {name: str(t) for name, t in zip(raw.ch_names, raw.get_channel_types())}
+    """Return channel-name to channel-type mapping."""
+    return {
+        name: str(channel_type)
+        for name, channel_type in zip(
+            raw.ch_names,
+            raw.get_channel_types(),
+        )
+    }
 
 
 def inspect_raw(raw) -> None:
-    """Print metadata about a raw object to stdout."""
+    """Print useful recording metadata."""
     print(f"  Number of channels          : {get_number_of_channels(raw)}")
     print(f"  Channel names               : {', '.join(get_channel_names(raw))}")
     print(f"  Sampling frequency          : {get_sampling_frequency(raw):g} Hz")
     print(f"  Recording duration          : {_format_timedelta(get_duration(raw))}")
     print(f"  Number of samples           : {raw.n_times}")
+
     types = get_channel_types(raw)
-    print(f"  Channel types               : {', '.join(sorted(set(types.values())))}")
+
+    print(
+        f"  Channel types               : "
+        f"{', '.join(sorted(set(types.values())))}"
+    )
+
     date = get_measurement_date(raw)
-    print(f"  Measurement date            : {date.isoformat() if date else 'Not available'}")
-    n_annot = len(raw.annotations)
-    if n_annot:
-        shown = min(n_annot, 50)
-        print(f"  Annotations                 : {shown} shown of {n_annot} total (first)")
-    else:
-        print(f"  Annotations                 : 0 total")
+
+    print(
+        f"  Measurement date            : "
+        f"{date.isoformat() if date else 'Not available'}"
+    )
+
+    annotation_count = len(raw.annotations)
+    print(f"  Annotations                 : {annotation_count} total")
 
 
 def _normalize_channel_label(label: str) -> str:
-    """Normalize a single channel label for comparison.
-
-    Uppercases, removes a trailing reference suffix (``-REF``, ``-AV`` ...)
-    and removes separators (``-``, ``_``, spaces).
-    The original label is always preserved by the caller.
-    """
+    """Normalize a channel label for monopolar-name comparison."""
     name = str(label).strip().upper()
-    for suffix in ("-AVREF", "_AVREF", "-REF", "_REF", "-AV", "_AV"):
+
+    for suffix in (
+        "-AVREF", "_AVREF",
+        "-REF", "_REF",
+        "-AV", "_AV",
+    ):
         if name.endswith(suffix):
-            name = name[: -len(suffix)]
+            name = name[:-len(suffix)]
             break
-    name = name.replace("-", "").replace("_", "").replace(" ", "")
-    return name
+
+    return re.sub(r"[-_\s]", "", name)
 
 
 def get_standardized_channel_names(raw) -> dict[str, str]:
-    """Map each original channel name to a normalized identifier.
-
-    Returns ``{original_name: normalized_name}``. Allows later
-    identification of standard EEG electrodes without renaming anything
-    in the raw object.
-    """
-    return {name: _normalize_channel_label(name) for name in get_channel_names(raw)}
+    """Map original names to normalized identifiers."""
+    return {
+        name: _normalize_channel_label(name)
+        for name in get_channel_names(raw)
+    }
 
 
 def build_channel_mapping(raw) -> dict[str, str]:
-    """Alias for :func:`get_standardized_channel_names` (helper naming)."""
+    """Compatibility alias for standardized channel mapping."""
     return get_standardized_channel_names(raw)
 
 
 def identify_standard_eeg_channels(raw) -> dict[str, str]:
-    """Map original channel names to standard 10-20 identifiers when possible.
+    """Identify channels matching individual 10-20 electrode labels.
 
-    Only names that clearly correspond to a known 10-20 electrode are
-    included. Original casing/reference suffixes are preserved in the key;
-    the mapped value is the canonical uppercase electrode label.
+    Bipolar derivations such as FP1-F7 are deliberately not returned here.
     """
-    valid = {_normalize_channel_label(ch) for ch in PLANNED_REFERENCE_CHANNELS}
-    mapping: dict[str, str] = {}
+    valid = {
+        _normalize_channel_label(name)
+        for name in PLANNED_REFERENCE_CHANNELS
+    }
+
+    mapping = {}
+
     for original, normalized in get_standardized_channel_names(raw).items():
         if normalized in valid:
             mapping[original] = normalized
+
     return mapping
 
 
-def check_compatibility(raw) -> dict:
-    """Run the NeuroSelect compatibility checks against a loaded raw object.
+def _normalize_bipolar_derivation(label: str) -> str:
+    """Normalize bipolar derivations while preserving electrode boundaries.
 
-    Returns a dict with keys: eeg_channels, sampling_frequency, duration,
-    compatible, and reasons. Does NOT claim compatibility for an EDF that
-    merely opens.
+    Examples:
+        FP1-F7   -> FP1-F7
+        T8-P8-0  -> T8-P8
+        T8-P8-1  -> T8-P8
     """
-    types = get_channel_types(raw)
-    eeg_channels = [name for name, t in types.items() if t.lower() == "eeg"]
-    sfreq = get_sampling_frequency(raw)
+    parts = [
+        part.strip().upper()
+        for part in str(label).split("-")
+        if part.strip()
+    ]
 
+    # Remove only the final EDF channel variant suffix.
+    if len(parts) >= 3 and parts[-1] in {"0", "1"}:
+        parts = parts[:-1]
+
+    return "-".join(parts)
+
+
+def get_bipolar_derivation_mapping(raw) -> dict[str, str]:
+    """Map original EEG channel names to normalized bipolar derivations."""
+    return {
+        name: _normalize_bipolar_derivation(name)
+        for name in get_eeg_channel_names(raw)
+    }
+
+
+def find_duplicate_derivation_groups(raw) -> dict[str, list[str]]:
+    """Find channel names that represent the same normalized derivation.
+
+    This identifies possible duplicate variants by naming convention.
+    It does not claim that their complete EEG signals are identical.
+    """
+    groups: dict[str, list[str]] = {}
+
+    for original, normalized in get_bipolar_derivation_mapping(raw).items():
+        groups.setdefault(normalized, []).append(original)
+
+    return {
+        derivation: names
+        for derivation, names in groups.items()
+        if len(names) > 1
+    }
+
+
+def get_unique_bipolar_derivations(raw) -> list[str]:
+    """Return unique normalized bipolar derivation names."""
+    return sorted(set(get_bipolar_derivation_mapping(raw).values()))
+
+
+def check_compatibility(raw) -> dict:
+    """Check whether an EDF supports the planned channel comparison.
+
+    Compatibility requires:
+    - At least four unique EEG derivations.
+    - A positive, finite sampling frequency.
+    - A positive recording duration.
+
+    Full 22-derivation compatibility is reported separately.
+    """
+    eeg_channels = get_eeg_channel_names(raw)
+    unique_derivations = get_unique_bipolar_derivations(raw)
+    duplicate_groups = find_duplicate_derivation_groups(raw)
+
+    sfreq = get_sampling_frequency(raw)
     reasons: list[str] = []
+
     compatible = True
 
     if not eeg_channels:
         compatible = False
-        reasons.append("No EEG channels detected in this file.")
-    elif len(eeg_channels) < 4:
-        compatible = False
-        reasons.append(
-            f"Only {len(eeg_channels)} EEG channel(s) found; at least 4 are needed "
-            "for the planned 22/5/4-channel comparison."
-        )
-    if sfreq <= 0:
-        compatible = False
-        reasons.append("Unusable sampling frequency (<= 0 Hz).")
-        duration = 0.0
-    else:
-        if sfreq < 1:
-            compatible = False
-            reasons.append("Sampling frequency below 1 Hz is unsupported.")
-        duration = get_duration(raw)
-        if duration <= 0:
-            compatible = False
-            reasons.append("Recording duration is zero or negative.")
+        reasons.append("No EEG channels detected.")
 
-    if not reasons:
+    if len(unique_derivations) < 4:
+        compatible = False
         reasons.append(
-            f"File provides {len(eeg_channels)} EEG channel(s) at {sfreq:g} Hz "
-            "with enough content for selector experiments."
+            f"Only {len(unique_derivations)} unique EEG derivations found; "
+            "at least 4 are required."
+        )
+
+    if not np.isfinite(sfreq) or sfreq <= 0:
+        compatible = False
+        duration = 0.0
+        reasons.append("Invalid or unusable sampling frequency.")
+    else:
+        duration = get_duration(raw)
+
+        if not np.isfinite(duration) or duration <= 0:
+            compatible = False
+            reasons.append("Recording duration is zero or invalid.")
+
+    planned = {
+        _normalize_bipolar_derivation(name)
+        for name in PLANNED_BIPOLAR_DERIVATIONS
+    }
+
+    available = set(unique_derivations)
+    matched = sorted(planned & available)
+    missing = sorted(planned - available)
+
+    full_22_compatible = len(matched) == len(planned)
+
+    if duplicate_groups:
+        reasons.append(
+            "Possible duplicate derivation variants detected: "
+            + ", ".join(
+                f"{key} ({', '.join(value)})"
+                for key, value in duplicate_groups.items()
+            )
+        )
+
+    if compatible:
+        reasons.append(
+            f"{len(eeg_channels)} EEG channel(s), "
+            f"{len(unique_derivations)} unique derivation(s), "
+            f"{sfreq:g} Hz."
         )
 
     return {
         "eeg_channels": len(eeg_channels),
+        "unique_eeg_derivations": len(unique_derivations),
         "sampling_frequency": sfreq,
         "duration": duration,
         "compatible": compatible,
+        "full_22_compatible": full_22_compatible,
+        "matched_planned_derivations": matched,
+        "missing_planned_derivations": missing,
+        "duplicate_derivation_groups": duplicate_groups,
         "reasons": reasons,
     }
 
 
 def print_compatibility(compat: dict, n_edf: int = 0) -> None:
-    """Print the DATASET COMPATIBILITY block for a compatibility dict."""
-    n_eeg = compat["eeg_channels"]
+    """Print a dataset compatibility report."""
     print()
     print("DATASET COMPATIBILITY")
-    print("-" * 20)
+    print("-" * 24)
     print(f"EDF files found: {n_edf}")
-    print(f"EEG channels: {n_eeg}")
+    print(f"EEG channels: {compat['eeg_channels']}")
+    print(f"Unique EEG derivations: {compat['unique_eeg_derivations']}")
     print(f"Sampling frequency: {compat['sampling_frequency']:g} Hz")
     print(f"Duration: {compat['duration']:.2f} seconds")
-    if n_eeg >= 22:
-        print("22-channel compatible: YES")
-    elif n_eeg >= 4:
-        print("22-channel compatible: NO (reduced-channel analysis possible)")
-    else:
-        print("22-channel compatible: NO")
+
+    print(
+        "22-derivation compatibility: "
+        f"{'YES' if compat['full_22_compatible'] else 'NO'}"
+    )
+
+    print(
+        "4-or-more derivations available: "
+        f"{'YES' if compat['compatible'] else 'NO'}"
+    )
+
     for reason in compat["reasons"]:
         print(f"Reason: {reason}")
 
 
-def print_dataset_summary(edf_files: list[Path], max_files: int = 5) -> None:
-    """Print a concise summary of the discovered EDF dataset."""
+def print_dataset_summary(
+    edf_files: list[Path],
+    max_files: int = 5,
+) -> None:
+    """Print a concise summary of discovered EDF files."""
+    if max_files < 0:
+        raise ValueError("max_files cannot be negative.")
+
     print(f"EDF files found: {len(edf_files)}")
-    if not edf_files:
-        return
+
     for path in edf_files[:max_files]:
         print(f"  - {path.name}")
+
     if len(edf_files) > max_files:
         print(f"  ... and {len(edf_files) - max_files} more")
 
@@ -281,57 +444,103 @@ def plot_eeg_segment(
     channels: list[str] | None = None,
     save_path: str | Path | None = None,
 ):
-    """Plot a short EEG segment on a copy, without full preloading.
+    """Plot a short EEG segment, loading only requested channels and samples."""
+    duration = float(duration)
 
-    If saving, the figure is written to ``save_path`` and the figure is
-    closed. Without a save path the plot window is shown interactively.
-    Only a small time window is read into memory.
-    """
-    import matplotlib
-
-    if save_path is not None:
-        matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    if not np.isfinite(duration) or duration <= 0:
+        raise ValueError("duration must be a finite positive number.")
 
     sfreq = get_sampling_frequency(raw)
-    t_start = 0.0
-    t_end = min(float(duration), get_duration(raw))
-    if t_end <= 0:
+    recording_duration = get_duration(raw)
+
+    if sfreq <= 0 or recording_duration <= 0:
+        print("  No usable EEG data available to plot.")
+        return None
+
+    start_sample = 0
+    stop_sample = min(
+        int(round(duration * sfreq)),
+        raw.n_times,
+    )
+
+    if stop_sample <= start_sample:
         print("  No data available to plot.")
         return None
 
-    with raw.copy():
-        try:
-            data, times = raw[:, int(t_start * sfreq):int(t_end * sfreq)]
-        except Exception as exc:
-            print(f"  Could not read EEG segment: {exc}")
+    if channels is None:
+        selected_channels = get_eeg_channel_names(raw)[:8]
+    else:
+        if not channels:
+            print("  No channels selected for plotting.")
             return None
 
-    n_rows = min(len(channels) if channels else len(raw.ch_names), 8)
-    if n_rows <= 0:
-        print("  No channels available to plot.")
-        return None
-    names = (channels[:n_rows] if channels else raw.ch_names[:n_rows])
-    try:
-        rows = [raw.ch_names.index(name) for name in names]
-    except ValueError as exc:
-        print(f"  Unknown channel name in plot request: {exc}")
+        unknown = [
+            name for name in channels
+            if name not in raw.ch_names
+        ]
+
+        if unknown:
+            raise ValueError(
+                f"Unknown channel name(s): {', '.join(unknown)}"
+            )
+
+        selected_channels = channels[:8]
+
+    if not selected_channels:
+        print("  No EEG channels available to plot.")
         return None
 
-    fig, axes = plt.subplots(n_rows, 1, figsize=(10, 0.8 * n_rows + 1), sharex=True)
-    if n_rows == 1:
-        axes = [axes]
-    for ax, row, name in zip(axes, rows, names):
-        ax.plot(times, data[row], lw=0.5)
+    # Read only the selected channels and requested time segment.
+    data = raw.get_data(
+        picks=selected_channels,
+        start=start_sample,
+        stop=stop_sample,
+    )
+
+    times = np.arange(start_sample, stop_sample) / sfreq
+
+    if data.size == 0:
+        print("  No EEG samples available to plot.")
+        return None
+
+    import matplotlib
+
+    if save_path is not None:
+        matplotlib.use("Agg", force=True)
+
+    import matplotlib.pyplot as plt
+
+    n_rows = len(selected_channels)
+
+    fig, axes = plt.subplots(
+        n_rows,
+        1,
+        figsize=(10, 0.8 * n_rows + 1),
+        sharex=True,
+        squeeze=False,
+    )
+
+    axes = axes.ravel()
+
+    for index, (ax, name) in enumerate(zip(axes, selected_channels)):
+        ax.plot(times, data[index], linewidth=0.5)
         ax.set_ylabel(name)
         ax.grid(True, alpha=0.3)
+
     axes[-1].set_xlabel("Time (s)")
     fig.suptitle(f"EEG segment with shape {data.shape}")
+    fig.tight_layout()
 
-    if save_path:
+    if save_path is not None:
         save_path = Path(save_path)
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(save_path, dpi=120, bbox_inches="tight")
+
+        fig.savefig(
+            save_path,
+            dpi=120,
+            bbox_inches="tight",
+        )
+
         plt.close(fig)
         print(f"  Saved inspection plot: {save_path}")
         return save_path

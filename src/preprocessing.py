@@ -1,170 +1,184 @@
-"""NeuroSelect lightweight EEG preprocessing + segmentation.
 
-Phase 3: prepare real EEG recordings for later electrode selection and
-CNN-BiLSTM training. Nothing here trains a model and no synthetic data
-is ever generated.
+"""NeuroSelect EEG preprocessing and segmentation.
 
-Selectivity rule set by an experimenter, then:
-    select_channels -> crop -> filter/notch -> normalize -> segment
+Phase 3: prepare real EEG recordings for electrode selection and model
+training. This module does not train models or generate synthetic data.
 
-Memory: all functions operate on one raw object at a time and prefer
-small cropped windows. No function loads every EDF in the dataset.
+Typical workflow:
+    select_channels -> crop -> filter -> normalize -> segment
+
+For model evaluation, fit normalization statistics on training data only
+and reuse those statistics for validation/test data.
 """
 
 from __future__ import annotations
 
 import logging
 import re
-from pathlib import Path
 
 import numpy as np
 
 from eeg_pipeline import (
-    PLOTS_DIR,
-    PROCESSED_DATA_DIR,
-    RAW_DATA_DIR,
-    _normalize_channel_label,
-    discover_edf_files,
-    get_channel_types,
     get_channel_names,
+    get_channel_types,
     get_sampling_frequency,
-    get_standardized_channel_names,
-    load_edf,
 )
 
 try:
     import mne
-except Exception:  # pragma: no cover - defensive
-    mne = None  # type: ignore[assignment]
+except ImportError:  # pragma: no cover
+    mne = None
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Defaults (configurable; never blindly applied to an incompatible dataset)
-# ---------------------------------------------------------------------------
-DEFAULT_LOW_FREQ = 0.5        # Hz, band-pass low edge
-DEFAULT_HIGH_FREQ = 40.0      # Hz, band-pass high edge
-DEFAULT_NOTCH_FREQ = 50.0     # Hz, mains notch (set 60.0 for US power)
+DEFAULT_LOW_FREQ = 0.5
+DEFAULT_HIGH_FREQ = 40.0
+
+# A 50 Hz notch is normally unnecessary after a 40 Hz low-pass.
+# Set this explicitly to 50.0 or 60.0 only when appropriate.
+DEFAULT_NOTCH_FREQ = None
+
 DEFAULT_WINDOW_SECONDS = 10.0
 DEFAULT_OVERLAP_SECONDS = 5.0
 DEFAULT_NORMALIZATION = "zscore"
 
+NZERO_EPS = 1e-12
+
+
 # ---------------------------------------------------------------------------
 # Filtering
 # ---------------------------------------------------------------------------
+
 def validate_filter_params(
     sfreq: float,
-    low_freq: float = DEFAULT_LOW_FREQ,
-    high_freq: float = DEFAULT_HIGH_FREQ,
+    low_freq: float | None = DEFAULT_LOW_FREQ,
+    high_freq: float | None = DEFAULT_HIGH_FREQ,
     notch_freq: float | None = DEFAULT_NOTCH_FREQ,
 ) -> list[str]:
-    """Return a list of problems for the requested filter configuration.
-
-    Returns an empty list if the configuration is valid for ``sfreq``.
-    """
+    """Return configuration errors for a recording's sampling frequency."""
     problems: list[str] = []
-    if sfreq <= 0:
-        problems.append(f"Invalid sampling frequency ({sfreq} Hz).")
-        # Nothing else can be judged meaningfully.
-        return problems
+
+    if not np.isfinite(sfreq) or sfreq <= 0:
+        return [f"Invalid sampling frequency: {sfreq!r} Hz."]
 
     nyquist = sfreq / 2.0
 
-    if low_freq is not None and low_freq <= 0:
-        problems.append(f"Low-pass edge must be positive (got {low_freq}).")
-    if high_freq is not None and high_freq <= 0:
-        problems.append(f"High-pass edge must be positive (got {high_freq}).")
-    if (
-        low_freq is not None
-        and high_freq is not None
-        and low_freq >= high_freq
+    for label, value in (
+        ("Low", low_freq),
+        ("High", high_freq),
+        ("Notch", notch_freq),
     ):
+        if value is not None and (
+            not np.isfinite(value) or value <= 0
+        ):
+            problems.append(f"{label} frequency must be positive and finite.")
+
+    if low_freq is not None and high_freq is not None:
+        if low_freq >= high_freq:
+            problems.append(
+                f"Low frequency ({low_freq}) must be below "
+                f"high frequency ({high_freq})."
+            )
+
+    for label, value in (("Low", low_freq), ("High", high_freq)):
+        if value is not None and value >= nyquist:
+            problems.append(
+                f"{label} frequency ({value} Hz) must be below "
+                f"Nyquist ({nyquist:g} Hz)."
+            )
+
+    if notch_freq is not None and notch_freq >= nyquist:
         problems.append(
-            f"Low-pass edge ({low_freq}) must be below high-pass edge ({high_freq})."
+            f"Notch frequency ({notch_freq} Hz) must be below "
+            f"Nyquist ({nyquist:g} Hz)."
         )
 
-    for label, value in (("low", low_freq), ("high", high_freq)):
-        if value is None:
-            continue
-        if value >= nyquist:
-            problems.append(
-                f"{label}-pass edge {value} Hz must be below the "
-                f"Nyquist frequency ({nyquist:g} Hz) of this dataset."
-            )
-
-    if notch_freq is not None:
-        if notch_freq <= 0:
-            problems.append(f"Notch frequency must be positive (got {notch_freq}).")
-        elif notch_freq >= nyquist:
-            problems.append(
-                f"Notch frequency {notch_freq} Hz is at/above the Nyquist "
-                f"frequency ({nyquist:g} Hz) of this dataset."
-            )
-        elif low_freq is not None and notch_freq < low_freq:
-            problems.append(
-                f"Notch frequency {notch_freq} Hz lies below the band-pass "
-                f"low edge ({low_freq} Hz); it would filter nothing useful."
-            )
     return problems
 
 
 def filter_eeg(
     raw,
-    low_freq: float = DEFAULT_LOW_FREQ,
-    high_freq: float = DEFAULT_HIGH_FREQ,
+    low_freq: float | None = DEFAULT_LOW_FREQ,
+    high_freq: float | None = DEFAULT_HIGH_FREQ,
     notch_freq: float | None = DEFAULT_NOTCH_FREQ,
     picks: list[str] | None = None,
     copy: bool = True,
 ):
-    """Apply band-pass (+ optional notch) filtering to a raw object.
+    """Band-pass and optionally notch-filter selected EEG channels.
 
-    Channel parameters are validated against the dataset's actual sampling
-    frequency first. Raises ``ValueError`` with actionable reasons if the
-    requested filters are not representable on this recording. Returns a
-    filtered copy by default; original data is never modified in place.
+    Returns a filtered Raw object. By default, the input is not modified.
+
+    Note: MNE may load data into memory when filtering a non-preloaded Raw
+    object. For long recordings, crop the recording before filtering.
     """
     if mne is None:
-        raise RuntimeError("MNE is not importable; cannot filter EEG.")
+        raise RuntimeError("MNE is not installed; cannot filter EEG.")
 
-    sfreq = get_sampling_frequency(raw)
-    problems = validate_filter_params(sfreq, low_freq, high_freq, notch_freq)
+    sfreq = float(get_sampling_frequency(raw))
+    problems = validate_filter_params(
+        sfreq, low_freq, high_freq, notch_freq
+    )
     if problems:
-        raise ValueError("Filter configuration incompatible with dataset:\n  " + "\n  ".join(problems))
+        raise ValueError(
+            "Invalid filter configuration:\n- " + "\n- ".join(problems)
+        )
 
-    working = raw.copy() if copy else raw
-    if working.n_times == 0:
+    if raw.n_times < 1:
         raise ValueError("Cannot filter an empty recording.")
 
-    if picks is None:
-        picks = get_channels_by_type(working)["eeg"]
+    working = raw.copy() if copy else raw
 
-    if picks:
-        # Ensure working object has data loaded (required for _data write-back).
-        if not getattr(working, "preload", False):
-            working.load_data()
-        fil = working.copy()
-        fil.pick(picks)
-        fil.filter(
-            l_freq=low_freq,
-            h_freq=high_freq,
-            picks="eeg",
-            method="fir",
-            verbose="ERROR",
-        )
-        if notch_freq is not None:
-            fil.notch_filter(
+    eeg_names = get_eeg_channel_names(working)
+
+    if picks is None:
+        selected = eeg_names
+    else:
+        requested = set(picks)
+        unknown = requested.difference(working.ch_names)
+        if unknown:
+            raise ValueError(
+                f"Requested channels not found: {sorted(unknown)}"
+            )
+
+        non_eeg = requested.difference(eeg_names)
+        if non_eeg:
+            raise ValueError(
+                f"Requested channels are not EEG channels: {sorted(non_eeg)}"
+            )
+
+        # Preserve the recording's channel order.
+        selected = [name for name in working.ch_names if name in requested]
+
+    if not selected:
+        raise ValueError("No EEG channels were selected for filtering.")
+
+    working.filter(
+        l_freq=low_freq,
+        h_freq=high_freq,
+        picks=selected,
+        method="fir",
+        verbose="ERROR",
+    )
+
+    if notch_freq is not None:
+        # A notch outside the retained passband has no useful effect.
+        if (
+            high_freq is not None
+            and notch_freq >= high_freq
+        ):
+            logger.info(
+                "Skipping %s Hz notch: it is outside the %s Hz "
+                "low-pass passband.",
+                notch_freq,
+                high_freq,
+            )
+        else:
+            working.notch_filter(
                 freqs=[notch_freq],
-                picks="eeg",
+                picks=selected,
                 method="fir",
                 verbose="ERROR",
             )
-        # Re-insert the filtered EEG channels back into the full working copy.
-        original = working
-        keep_idxs = [i for i, ch in enumerate(original.ch_names) if ch in picks]
-        for i, ch in zip(keep_idxs, picks):
-            original._data[i] = fil.get_data(picks=[ch])[0]
-        original.info["bads"] = [b for b in original.info.get("bads", [])]
-        return original
 
     return working
 
@@ -172,75 +186,66 @@ def filter_eeg(
 # ---------------------------------------------------------------------------
 # Channel handling
 # ---------------------------------------------------------------------------
+
 def get_channels_by_type(raw) -> dict[str, list[str]]:
-    """Group channel names by MNE channel type (eeg, eog, stim, misc ...)."""
+    """Group channel names by their MNE channel type."""
     names = get_channel_names(raw)
     types = get_channel_types(raw)
+
     grouped: dict[str, list[str]] = {}
     for name in names:
-        grouped.setdefault(types[name], []).append(name)
+        channel_type = types.get(name, "misc")
+        grouped.setdefault(channel_type, []).append(name)
+
     return grouped
 
 
 def get_eeg_channel_names(raw) -> list[str]:
-    """Return only channels whose MNE type is 'eeg'."""
-    grouped = get_channels_by_type(raw)
-    return list(grouped.get("eeg", []))
+    """Return channel names identified by MNE as EEG."""
+    return get_channels_by_type(raw).get("eeg", [])
 
 
-CHANNEL_ALIASES: dict[str, list[str]] = {
-    "T3": ["T3", "T7"],
-    "T7": ["T7", "T3"],
-    "T4": ["T4", "T8"],
-    "T8": ["T8", "T4"],
-    "T5": ["T5", "P7"],
-    "P7": ["P7", "T5"],
-    "T6": ["T6", "P8"],
-    "P8": ["P8", "T6"],
-}
+def _channel_key(name: str) -> str:
+    """Normalize case and whitespace without removing bipolar separators."""
+    return re.sub(r"\s+", "", str(name)).upper()
 
 
-def match_channel_requests(raw, requested: list[str]) -> tuple[list[str], list[str]]:
-    """Match requested channel labels against the recording.
+def match_channel_requests(
+    raw,
+    requested: list[str],
+) -> tuple[list[str], list[str]]:
+    """Match exact channel derivation names, ignoring case and whitespace.
 
-    Matching is case/reference insensitive (uses the Phase 2 helper
-    ``eeg_pipeline._normalize_channel_label``). Supports matching monopolar
-    electrodes from bipolar pair labels (e.g. 'FP1-F7' matches 'FP1') and
-    10-20 standard aliases (e.g. 'T4' matches 'T8').
-    Returns ``(available_original_names, missing_requests)``. The original
-    channel names are always preserved.
+    Bipolar derivations such as FP1-F7 are treated as complete channels.
+    They are never treated as equivalent to individual electrodes such as
+    FP1 or F7.
     """
-    lookup: dict[str, str] = {}  # normalized label -> original name
-    for original in get_channel_names(raw):
-        norm = _normalize_channel_label(original)
-        lookup.setdefault(norm, original)
-        # Support bipolar EEG pair labels (e.g. "FP1-F7" -> "FP1", "F7")
-        if "-" in original:
-            parts = original.split("-")
-            for part in parts:
-                p_norm = _normalize_channel_label(part)
-                if p_norm and p_norm not in lookup:
-                    lookup[p_norm] = original
+    available_names = get_channel_names(raw)
 
-    available: list[str] = []
+    lookup: dict[str, str] = {}
+    for original in available_names:
+        key = _channel_key(original)
+        if key in lookup:
+            raise ValueError(
+                "Channel names become ambiguous after normalization: "
+                f"{lookup[key]!r} and {original!r}."
+            )
+        lookup[key] = original
+
+    matched: list[str] = []
     missing: list[str] = []
     seen: set[str] = set()
-    for req in requested:
-        key = _normalize_channel_label(req)
-        matched = lookup.get(key)
-        if matched is None:
-            # Check 10-20 standard electrode aliases (e.g. T4 <-> T8)
-            for alt in CHANNEL_ALIASES.get(key, []):
-                matched = lookup.get(alt)
-                if matched is not None:
-                    break
-        if matched is not None:
-            if matched not in seen:
-                available.append(matched)
-                seen.add(matched)
-        else:
-            missing.append(req)
-    return available, missing
+
+    for request in requested:
+        original = lookup.get(_channel_key(request))
+
+        if original is None:
+            missing.append(request)
+        elif original not in seen:
+            matched.append(original)
+            seen.add(original)
+
+    return matched, missing
 
 
 def select_channels(
@@ -248,48 +253,66 @@ def select_channels(
     requested: list[str] | None = None,
     ignore_non_eeg: bool = True,
 ):
-    """Select a safe channel subset.
+    """Return (selected_raw, ignored_names, missing_channels).
 
-    Returns ``(picked_raw, ignored_names, missing_channels)``.
+    If requested is None, all EEG channels are selected.
 
-    - ``requested=None``: pick all EEG channels; non-EEG channels are
-      reported in ``ignored_names``.
-    - ``requested=[...]``: match by normalized label; unmatched requests go
-      to ``missing_channels`` and are NOT silently synthesized.
-    - If nothing is selected, ``picked_raw`` is ``None``.
-    Specific 5/4-electrode selection is Phase 4 and is not performed here.
+    If requested is supplied, exact channel derivation names are matched.
+    Unmatched names are reported and never synthesized.
+
+    ignore_non_eeg is retained for API compatibility. Non-EEG channels are
+    always excluded from the returned selection.
     """
+    all_names = get_channel_names(raw)
+    eeg_names = get_eeg_channel_names(raw)
+
     if requested is None:
-        available = get_eeg_channel_names(raw)
-        all_names = get_channel_names(raw)
-        ignored = [ch for ch in all_names if ch not in available]
+        available = eeg_names
         missing: list[str] = []
     else:
-        available, missing = match_channel_requests(raw, requested)
-        ignored = [ch for ch in get_channel_names(raw) if ch not in available]
+        matched, missing = match_channel_requests(raw, requested)
+        available = [name for name in matched if name in eeg_names]
+
+        # A matching channel that is not EEG is not silently selected.
+        non_eeg_matches = [name for name in matched if name not in eeg_names]
+        missing.extend(non_eeg_matches)
+
+    ignored = [name for name in all_names if name not in available]
 
     if not available:
         return None, ignored, missing
 
     selected = raw.copy()
     selected.pick(available)
-    kept = get_channel_names(selected)
-    if len(kept) < len(available):
-        missing.extend([ch for ch in available if ch not in kept])
+
     return selected, ignored, missing
 
 
 # ---------------------------------------------------------------------------
-# Normalization (per-channel, leakage-safe)
+# Normalization
 # ---------------------------------------------------------------------------
-NZERO_EPS = 1e-12
 
+def compute_normalization_stats(
+    data: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Calculate per-channel mean and standard deviation.
 
-def compute_normalization_stats(data: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Per-channel mean/std over the time axis (axis=1). Data (n, t)."""
+    Expected input shape: (channels, samples).
+    """
     data = np.asarray(data, dtype=np.float64)
+
+    if data.ndim != 2:
+        raise ValueError(
+            f"Expected 2-D data (channels, samples), got {data.shape}."
+        )
+    if data.shape[0] == 0 or data.shape[1] == 0:
+        raise ValueError("Cannot calculate statistics on empty data.")
+    if not np.all(np.isfinite(data)):
+        raise ValueError("Input data contains NaN or infinite values.")
+
     mean = data.mean(axis=1)
     std = data.std(axis=1)
+
     return mean, std
 
 
@@ -299,17 +322,40 @@ def apply_normalization(
     std: np.ndarray,
     eps: float = NZERO_EPS,
 ) -> np.ndarray:
-    """Apply precomputed per-channel z-score to ``data`` (n, t).
-
-    Channels with std <= eps are left at zero to avoid division blow-ups.
-    ``mean``/``std`` must be computed on the TRAINING fold only when used
-    inside the ML pipeline (see module docstring).
-    """
+    """Apply previously calculated per-channel z-score statistics."""
     data = np.asarray(data, dtype=np.float64)
-    std_safe = np.where(std <= eps, 1.0, std)
-    normalized = (data - mean[:, None]) / std_safe[:, None]
-    if np.any(std <= eps):
-        logger.warning("Channels with (near-)zero std were zeroed: %d", int(np.count_nonzero(std <= eps)))
+    mean = np.asarray(mean, dtype=np.float64)
+    std = np.asarray(std, dtype=np.float64)
+
+    if data.ndim != 2:
+        raise ValueError("Data must have shape (channels, samples).")
+    if mean.ndim != 1 or std.ndim != 1:
+        raise ValueError("Mean and std must be one-dimensional arrays.")
+    if mean.shape[0] != data.shape[0] or std.shape[0] != data.shape[0]:
+        raise ValueError(
+            "Mean/std channel count must match the data channel count."
+        )
+    if not np.all(np.isfinite(data)):
+        raise ValueError("Input data contains NaN or infinite values.")
+    if not np.all(np.isfinite(mean)) or not np.all(np.isfinite(std)):
+        raise ValueError("Normalization statistics must be finite.")
+    if np.any(std < 0):
+        raise ValueError("Standard deviations cannot be negative.")
+    if not np.isfinite(eps) or eps <= 0:
+        raise ValueError("eps must be a positive finite number.")
+
+    zero_variance = std <= eps
+    safe_std = np.where(zero_variance, 1.0, std)
+
+    normalized = (data - mean[:, None]) / safe_std[:, None]
+
+    if np.any(zero_variance):
+        normalized[zero_variance, :] = 0.0
+        logger.warning(
+            "Zeroed %d channel(s) with near-zero standard deviation.",
+            int(np.count_nonzero(zero_variance)),
+        )
+
     return normalized
 
 
@@ -317,15 +363,14 @@ def normalize_channels(
     data: np.ndarray,
     method: str = DEFAULT_NORMALIZATION,
 ) -> np.ndarray:
-    """Fit and apply per-channel normalization (convenience, exploration only).
+    """Fit and apply normalization to the supplied data.
 
-    ``method='zscore'`` (default). This version computes statistics from the
-    data it receives; when building the final pipeline, use
-    ``compute_normalization_stats`` on training data and
-    ``apply_normalization`` on validation/test data to avoid leakage.
+    Exploration convenience only. For model evaluation, calculate
+    statistics on training data and reuse them on validation/test data.
     """
-    if method not in ("zscore",):
+    if method != "zscore":
         raise ValueError(f"Unsupported normalization method: {method!r}")
+
     mean, std = compute_normalization_stats(data)
     return apply_normalization(data, mean, std)
 
@@ -333,8 +378,10 @@ def normalize_channels(
 # ---------------------------------------------------------------------------
 # Segmentation
 # ---------------------------------------------------------------------------
+
 def _samples_at(sfreq: float, seconds: float) -> int:
-    return int(round(seconds * sfreq))
+    """Convert seconds to the nearest whole sample."""
+    return int(round(sfreq * seconds))
 
 
 def segment_eeg(
@@ -343,119 +390,167 @@ def segment_eeg(
     overlap: float = DEFAULT_OVERLAP_SECONDS,
     sfreq: float = 100.0,
 ) -> np.ndarray:
-    """Sliding-window segmentation of ``data``.
+    """Create full sliding windows.
 
-    Array layout: ``(n_segments, n_channels, window_samples)``. Only full
-    windows are produced; a leftover tail is dropped rather than padded
-    (no fabricated samples). Errors are raised for invalid configs.
+    Input shape: (channels, samples).
+    Output shape: (segments, channels, window_samples).
+
+    Incomplete trailing samples are discarded, never padded.
     """
-    if window_size <= 0:
-        raise ValueError(f"window_size must be > 0 (got {window_size}).")
-    if overlap < 0:
-        raise ValueError(f"overlap must be >= 0 (got {overlap}).")
+    if not np.isfinite(window_size) or window_size <= 0:
+        raise ValueError("window_size must be positive and finite.")
+    if not np.isfinite(overlap) or overlap < 0:
+        raise ValueError("overlap must be non-negative and finite.")
     if overlap >= window_size:
-        raise ValueError(
-            f"overlap ({overlap}) must be smaller than window_size ({window_size})."
-        )
-    if sfreq <= 0:
-        raise ValueError(f"sfreq must be > 0 (got {sfreq}).")
+        raise ValueError("overlap must be smaller than window_size.")
+    if not np.isfinite(sfreq) or sfreq <= 0:
+        raise ValueError("sfreq must be positive and finite.")
 
     window_samples = _samples_at(sfreq, window_size)
     step_samples = _samples_at(sfreq, window_size - overlap)
-    if step_samples < 1:
+
+    if window_samples < 1 or step_samples < 1:
         raise ValueError(
-            f"Window extent ({window_size}s, {window_samples} samples) / step "
-            "resolves to <1 sample; increase window_size or sfreq."
+            "Window or step duration resolves to fewer than one sample."
         )
 
     data = np.asarray(data, dtype=np.float64)
-    if data.ndim == 1:
-        data = data[None, :]
-        n_channels, n_samples = data.shape
-    elif data.ndim == 2:
-        n_channels, n_samples = data.shape
-    else:
-        raise ValueError(f"data must be 2-D (channels, samples); got shape {data.shape}")
 
-    if n_samples < window_samples:
+    if data.ndim == 1:
+        data = data[np.newaxis, :]
+    elif data.ndim != 2:
         raise ValueError(
-            f"Data has only {n_samples} samples (< window {window_samples}). "
-            "Cannot form a single full window."
+            f"Expected 1-D or 2-D EEG data, got shape {data.shape}."
         )
 
-    n_segments = (n_samples - window_samples) // step_samples + 1
-    segments = np.stack(
-        [
-            data[:, i * step_samples : i * step_samples + window_samples]
-            for i in range(n_segments)
-        ]
+    n_channels, n_samples = data.shape
+
+    if n_channels == 0:
+        raise ValueError("No channels were supplied.")
+    if n_samples < window_samples:
+        raise ValueError(
+            f"Recording has {n_samples} samples, but a full window "
+            f"requires {window_samples} samples."
+        )
+    if not np.all(np.isfinite(data)):
+        raise ValueError("EEG data contains NaN or infinite values.")
+
+    starts = range(
+        0,
+        n_samples - window_samples + 1,
+        step_samples,
     )
-    return np.ascontiguousarray(segments)
+
+    segments = [
+        data[:, start:start + window_samples]
+        for start in starts
+    ]
+
+    return np.stack(segments, axis=0)
 
 
 # ---------------------------------------------------------------------------
-# Annotation / label handling (no invented labels)
+# EDF annotation handling
 # ---------------------------------------------------------------------------
-# Very conservative, dataset-agnostic defaults expressed as regex patterns
-# (searched case-insensitively). Real datasets MUST still be audited in a
-# dataset-specific mapping block before training.
+
 DEFAULT_ANNOTATION_LABELS: dict[str, tuple[str, ...]] = {
     "seizure": (r"\bsz\d*\b", r"seiz", r"ictal"),
-    "background": (r"background", r"non.?seizure", r"interictal", r"preictal", r"normal"),
+    "background": (
+        r"background",
+        r"non.?seizure",
+        r"interictal",
+        r"normal",
+    ),
 }
 
 
 def label_event_regions(raw):
-    """Read annotations and tag each with one of seizure/background/unknown.
+    """Classify EDF annotations conservatively.
 
-    Returns ``(regions, unmapped_descriptions)`` where each region is:
-    ``{onset, duration, description, label}``. Matching uses conservative
-    regex patterns; descriptions that match nothing are tagged ``'unknown'``
-    and reported in ``unmapped_descriptions`` - they are never assumed to
-    mean anything. `sz1`, `sz2` style tokens (CHB-MIT style) are recognized.
+    Returns:
+        regions: dictionaries containing onset, duration, description, label
+        unmapped_descriptions: descriptions not recognized by the patterns
+
+    This function reads EDF annotations only. It does not parse CHB-MIT
+    summary text files.
     """
-    ann = raw.annotations
-
-    def score(description: str) -> list[str]:
-        text = description.lower()
-        hits: list[str] = []
-        for label, patterns in DEFAULT_ANNOTATION_LABELS.items():
-            if any(re.search(p, text) for p in patterns):
-                hits.append(label)
-        return hits
+    annotations = raw.annotations
 
     regions: list[dict] = []
     unmapped: set[str] = set()
-    for i in range(len(ann)):
-        desc = str(ann.description[i])
-        hits = score(desc)
-        # Prefer 'seizure' whenever any seizure pattern fired.
-        label = "seizure" if "seizure" in hits else (hits[0] if hits else "unknown")
-        if not hits:
-            unmapped.add(desc)
+
+    for index in range(len(annotations)):
+        description = str(annotations.description[index])
+        text = description.lower()
+
+        hits: list[str] = []
+
+        for label, patterns in DEFAULT_ANNOTATION_LABELS.items():
+            if any(re.search(pattern, text) for pattern in patterns):
+                hits.append(label)
+
+        if "seizure" in hits:
+            label = "seizure"
+        elif "background" in hits:
+            label = "background"
+        else:
+            label = "unknown"
+            unmapped.add(description)
+
         regions.append(
             {
-                "onset": float(ann.onset[i]),
-                "duration": float(ann.duration[i]),
-                "description": desc,
+                "onset": float(annotations.onset[index]),
+                "duration": float(annotations.duration[index]),
+                "description": description,
                 "label": label,
             }
         )
+
     return regions, sorted(unmapped)
 
 
 # ---------------------------------------------------------------------------
-# Pipeline helpers for memory-safe, chunked processing
+# Cropping
 # ---------------------------------------------------------------------------
-def crop_raw(raw, max_seconds: float | None = 60.0, max_samples: int | None = None):
-    """Return a cropped copy of ``raw`` limited to the first N seconds/samples.
 
-    Keeps heavy operations off whole multi-hour recordings while testing.
+def crop_raw(
+    raw,
+    max_seconds: float | None = 60.0,
+    max_samples: int | None = None,
+):
+    """Return a copy containing at most the requested initial samples.
+
+    Use this before filtering when testing a long recording. If both limits
+    are supplied, the smaller limit is used.
     """
-    n_total = raw.n_times
-    if max_samples is None and max_seconds is not None:
-        max_samples = int(max_seconds * get_sampling_frequency(raw))
-    elif max_samples is None:
-        max_samples = n_total
-    n_keep = max(1, min(int(max_samples), n_total))
-    return raw.copy().crop(tmin=0.0, tmax=(n_keep - 1) / get_sampling_frequency(raw))
+    if raw.n_times < 1:
+        raise ValueError("Cannot crop an empty recording.")
+
+    sfreq = float(get_sampling_frequency(raw))
+
+    if max_seconds is not None:
+        if not np.isfinite(max_seconds) or max_seconds <= 0:
+            raise ValueError("max_seconds must be positive and finite.")
+        seconds_limit = _samples_at(sfreq, max_seconds)
+    else:
+        seconds_limit = raw.n_times
+
+    if max_samples is not None:
+        if isinstance(max_samples, bool) or int(max_samples) != max_samples:
+            raise ValueError("max_samples must be a positive integer.")
+        if max_samples <= 0:
+            raise ValueError("max_samples must be positive.")
+        sample_limit = int(max_samples)
+    else:
+        sample_limit = raw.n_times
+
+    n_keep = min(raw.n_times, seconds_limit, sample_limit)
+
+    if n_keep < 1:
+        raise ValueError("Crop limits produced an empty recording.")
+
+    return raw.copy().crop(
+        tmin=0.0,
+        tmax=(n_keep - 1) / sfreq,
+        include_tmax=True,
+    )

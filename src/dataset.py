@@ -1,82 +1,102 @@
-"""NeuroSelect Phase 6 dataset preparation (leakage-safe, memory-light).
 
-Builds the three experimental configurations (22 / 5 / 4 channels) from REAL
-EDF recordings without producing any fabricated data:
+"""NeuroSelect Phase 6: leakage-aware EEG dataset preparation.
 
-    1. subject/session-aware train/val/test split (never mixes windows of a
-       recording across splits)
-    2. montage per configuration:
-          * 22 channels -> common EEG channels across TRAINING recordings
-          *  5 channels -> Phase 4 selected_channels.json["top_5"]
-          *  4 channels -> Phase 4 selected_channels.json["top_4"]
-    3. per-channel normalization statistics computed on TRAINING records only
-       and applied to validation/test
-    4. sequential, memory-light segmentation + annotation-based labeling
-    5. final layout (samples, timesteps, channels), float32, ready for the
-       CNN-BiLSTM model (model.to_model_orientation contract)
+- Splits EDF recordings before feature selection.
+- Uses CHB-MIT summary seizure intervals.
+- Uses the verified bipolar derivation names.
+- Calculates channel importance from training recordings only.
+- Calculates normalization statistics from training recordings only.
+- Reads EDF data in chunks instead of loading complete recordings.
+- Preserves seizure windows when applying dataset limits.
 
-Labels come only from the real EDF annotations. Windows that cannot be
-confidently labeled are excluded - never guessed.
+Important: unannotated periods are treated as background only because
+USE_UNANNOTATED_AS_BACKGROUND is explicitly enabled. This is weak labeling,
+not independently verified clinical normal EEG.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 
 import numpy as np
+from scipy.signal import butter, sosfiltfilt
 
 try:
-    from config import METRICS_DIR, RAW_DATA_DIR  # noqa: F401
-except ImportError:  # pragma: no cover - fallback when src/ is on sys.path
-    import sys as _sys
+    from config import METRICS_DIR, RAW_DATA_DIR
+except ImportError:
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from config import METRICS_DIR, RAW_DATA_DIR
 
-    _sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from config import METRICS_DIR, RAW_DATA_DIR  # noqa: F401
-
-import eeg_pipeline as ep  # noqa: E402
-import electrode_selection as es  # noqa: E402
-import preprocessing as pp  # noqa: E402
+import eeg_pipeline as ep
+import electrode_selection as es
+import preprocessing as pp
 
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Experiment constants (documented; identical settings for 22/5/4)
+# Configuration
 # ---------------------------------------------------------------------------
+
 RANDOM_SEED = 42
 
-# Preprocessing (reuse Phase 3 defaults; MUST match Phase 4 selection run and
-# the segmentation used at training so windows are directly comparable).
 LOW_FREQ = pp.DEFAULT_LOW_FREQ
 HIGH_FREQ = pp.DEFAULT_HIGH_FREQ
 NOTCH_FREQ = pp.DEFAULT_NOTCH_FREQ
+
 WINDOW_SECONDS = pp.DEFAULT_WINDOW_SECONDS
 OVERLAP_SECONDS = pp.DEFAULT_OVERLAP_SECONDS
 
-MAX_SECONDS_PER_RECORDING = 3600.0  # at most 1 h per recording
-MAX_WINDOWS_PER_FILE = 1000         # stride-shrink very long recordings
+CHUNK_SECONDS = 60.0
+FILTER_CONTEXT_SECONDS = 2.0
 
-# Memory guards: keep every split's window count bounded so the in-RAM
-# float32 tensors stay small on ~7.9 GB usable machines.
+MAX_WINDOWS_PER_FILE = 1000
 MAX_WINDOWS_TRAIN = 2000
 MAX_WINDOWS_VAL = 500
 MAX_WINDOWS_TEST = 500
 
-USE_UNANNOTATED_AS_BACKGROUND = True  # mirrors Phase 4 choice
+USE_UNANNOTATED_AS_BACKGROUND = True
 
-# Arrays are stored as float32 for the model (half the memory of float64).
 DTYPE = np.float32
-
 EPS = 1e-12
 
+# Canonical bipolar derivations expected in the CHB06 montage.
+EXPECTED_BIPOLAR_CHANNELS = [
+    "FP1-F7",
+    "F7-T7",
+    "T7-P7",
+    "P7-O1",
+    "FP1-F3",
+    "F3-C3",
+    "C3-P3",
+    "P3-O1",
+    "FP2-F4",
+    "F4-C4",
+    "C4-P4",
+    "P4-O2",
+    "FP2-F8",
+    "F8-T8",
+    "T8-P8",
+    "P8-O2",
+    "FZ-CZ",
+    "CZ-PZ",
+    "P7-T7",
+    "T7-FT9",
+    "FT9-FT10",
+    "FT10-T8",
+]
+
 
 # ---------------------------------------------------------------------------
-# Discovery + split
+# Discovery and splitting
 # ---------------------------------------------------------------------------
+
 def discover_dataset() -> list[Path]:
-    """All EDF/EDF+GZ files under config.RAW_DATA_DIR (reuses Phase 2/3)."""
-    return list(pp.discover_edf_files())
+    """Discover EDF recordings."""
+    return sorted(Path(p) for p in pp.discover_edf_files())
 
 
 def split_recordings(
@@ -84,393 +104,781 @@ def split_recordings(
     train_fraction: float = 0.7,
     val_fraction: float = 0.15,
 ):
-    """Deterministic subject/session-aware train/val/test split.
+    """Split recordings before segmentation or feature selection.
 
-    Every recording of a subject stays in exactly one split. Subject groups
-    are ordered by id and assigned by SUBJECT count (not recording count),
-    guaranteeing a non-empty val/test whenever >= 3 subjects (or >= 3 files
-    in the fallbacks) exist.
-
-    With a single subject a subject-independent split is impossible; the
-    code falls back to a session-level (file-level) split and documents the
-    leakage limitation rather than pretending independence.
+    If multiple subjects exist, split by subject.
+    Otherwise, split by recording and document the limitation.
     """
-    files = sorted(edf_files)
-    total = len(files)
-    if total == 0:
+    files = sorted(Path(f) for f in edf_files)
+
+    if not files:
         return [], [], [], "empty dataset"
 
-    ids = [es.infer_subject_id(f) for f in files]
+    if not 0 < train_fraction < 1:
+        raise ValueError("train_fraction must be between 0 and 1.")
 
-    def _trim(n_train: int, n_val: int, avail: int):
-        """Ensure train >= 1, val >= 1, test >= 1 whenever avail >= 3."""
-        if avail >= 3:
-            if n_train + n_val >= avail:
-                n_val = max(1, avail - 1 - n_train)
-            if n_train + n_val >= avail:
-                n_train = max(1, avail - 2)
-                n_val = 1
-        return n_train, n_val
+    if not 0 < val_fraction < 1:
+        raise ValueError("val_fraction must be between 0 and 1.")
 
-    if all(i is not None for i in ids):
-        subjects = sorted(set(ids))
-        n_subj = len(subjects)
-        if n_subj >= 3:
-            n_tr_s = max(1, int(round(n_subj * train_fraction)))
-            n_va_s = max(1, int(round(n_subj * val_fraction)))
-            n_tr_s, n_va_s = _trim(n_tr_s, n_va_s, n_subj)
-            train, val, test = [], [], []
-            for idx, subj in enumerate(subjects):
-                subj_files = [f for f, i in zip(files, ids) if i == subj]
-                if idx < n_tr_s:
-                    train.extend(subj_files)
-                elif idx < n_tr_s + n_va_s:
-                    val.extend(subj_files)
-                else:
-                    test.extend(subj_files)
-            return train, val, test, (
-                "subject-level split (deterministic; every recording of a "
-                "subject stays in exactly one split)"
-            )
-        # one or two subjects only: session-level fallback, documented
-        n_tr_f = max(1, int(round(total * train_fraction)))
-        n_va_f = max(1, int(round(total * val_fraction)))
-        n_tr_f, n_va_f = _trim(n_tr_f, n_va_f, total)
-        train = files[:n_tr_f]
-        val = files[n_tr_f:n_tr_f + n_va_f]
-        test = files[n_tr_f + n_va_f:]
-        return train, val, test, (
-            f"session-level split of the same {n_subj} subject(s); NOT "
-            "subject-independent (subject leakage between splits is present "
-            "and documented)"
+    if train_fraction + val_fraction >= 1:
+        raise ValueError(
+            "train_fraction + val_fraction must be less than 1."
         )
 
-    n_tr = max(1, int(round(total * train_fraction)))
-    n_va = max(1, int(round(total * val_fraction)))
-    n_tr, n_va = _trim(n_tr, n_va, total)
-    train = files[:n_tr]
-    val = files[n_tr:n_tr + n_va]
-    test = files[n_tr + n_va:]
-    return train, val, test, (
-        "file-level split (subject id not inferable from file names; subject "
-        "independence cannot be guaranteed)"
+    if len(files) < 3:
+        raise ValueError(
+            "At least three recordings are required for train/val/test."
+        )
+
+    subject_ids = [es.infer_subject_id(f) for f in files]
+
+    if all(s is not None for s in subject_ids):
+        subjects = sorted(set(subject_ids))
+
+        if len(subjects) >= 3:
+            n_train = max(1, round(len(subjects) * train_fraction))
+            n_val = max(1, round(len(subjects) * val_fraction))
+
+            while n_train + n_val >= len(subjects):
+                if n_train > 1:
+                    n_train -= 1
+                else:
+                    n_val -= 1
+
+            train_subjects = set(subjects[:n_train])
+            val_subjects = set(
+                subjects[n_train:n_train + n_val]
+            )
+            test_subjects = set(subjects) - train_subjects - val_subjects
+
+            train = [
+                f for f, s in zip(files, subject_ids)
+                if s in train_subjects
+            ]
+            val = [
+                f for f, s in zip(files, subject_ids)
+                if s in val_subjects
+            ]
+            test = [
+                f for f, s in zip(files, subject_ids)
+                if s in test_subjects
+            ]
+
+            return train, val, test, "subject-level split"
+
+    # One subject or incomplete subject identifiers:
+    # deterministic recording-level split.
+    n = len(files)
+    n_train = max(1, int(round(n * train_fraction)))
+    n_val = max(1, int(round(n * val_fraction)))
+
+    if n_train + n_val >= n:
+        n_train = n - 2
+        n_val = 1
+
+    logger.warning(
+        "Recording-level split: subject-independent generalization "
+        "cannot be established."
+    )
+
+    return (
+        files[:n_train],
+        files[n_train:n_train + n_val],
+        files[n_train + n_val:],
+        "recording-level split; one-subject generalization only",
     )
 
 
 # ---------------------------------------------------------------------------
-# Channel metadata (no data arrays involved)
+# Channel-name normalization
 # ---------------------------------------------------------------------------
+
+def _canonical_channel(name: str) -> str:
+    """Normalize bipolar derivation names and duplicate suffixes."""
+    value = re.sub(r"\s+", "", str(name)).upper()
+
+    # CHB-MIT may contain duplicate variants such as T8-P8-0/-1.
+    value = re.sub(r"-[01]$", "", value)
+
+    return value
+
+
+def _channel_map(raw) -> dict[str, str]:
+    """Map canonical derivation names to actual EDF channel names."""
+    mapping = {}
+
+    for name in ep.get_eeg_channel_names(raw):
+        canonical = _canonical_channel(name)
+
+        if canonical not in mapping:
+            mapping[canonical] = name
+
+    return mapping
+
+
 def common_channels_across(files) -> list[str]:
-    """EEG channel names present in EVERY listed recording.
+    """Find common canonical bipolar derivations across recordings."""
+    common = None
 
-    Metadata-only (never loads the data array). Used for the 22-channel
-    configuration montage.
-    """
-    common: list[str] | None = None
-    for f in files:
-        raw = ep.load_edf(f, preload=False)
+    for path in files:
+        raw = ep.load_edf(path, preload=False)
+
         try:
-            names = pp.get_eeg_channel_names(raw)
+            names = set(_channel_map(raw))
         finally:
             raw.close()
-        if common is None:
-            common = list(names)
-        else:
-            keep = set(names)
-            common = [c for c in common if c in keep]
-        if not common:
-            break
-    return common or []
 
+        common = names if common is None else common.intersection(names)
 
-def filter_files_with_channels(files, channels: list[str]):
-    """Keep recordings that contain every requested electrode (normalized match).
+    if not common:
+        return []
 
-    Fairness guarantee: recordings missing any electrode of the reduced
-    montage(s) cannot serve all three configurations, so they are dropped
-    from the whole experiment. Returns ``(ok_files, dropped_files)``.
-    """
-    needed = {pp._normalize_channel_label(c) for c in channels}
-    ok: list = []
-    dropped: list = []
-    for f in files:
-        raw = ep.load_edf(f, preload=False)
-        try:
-            present = {
-                pp._normalize_channel_label(name)
-                for name in pp.get_eeg_channel_names(raw)
-            }
-        finally:
-            raw.close()
-        if needed.issubset(present):
-            ok.append(f)
-        else:
-            dropped.append(f)
-    return ok, dropped
+    ordered = [
+        name for name in EXPECTED_BIPOLAR_CHANNELS
+        if name in common
+    ]
 
-
-def load_selected_channels(path=None):
-    """Load Phase 4 ``selected_channels.json``.
-
-    Returns ``({"top_5": [...], "top_4": [...]})`` or ``None`` when the file
-    is absent/malformed (the experiment then must not invent channels).
-    """
-    if path is None:
-        path = METRICS_DIR / "selected_channels.json"
-    path = Path(path)
-    if not path.is_file():
-        return None
-    try:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError) as exc:
-        logger.warning("Could not read selected channels file: %s", exc)
-        return None
-    top5 = data.get("top_5")
-    top4 = data.get("top_4")
-    if not isinstance(top5, list) or not isinstance(top4, list):
-        return None
-    return {"top_5": [str(c) for c in top5][:5],
-            "top_4": [str(c) for c in top4][:4]}
-
-
-# ---------------------------------------------------------------------------
-# Per-recording preparation (sequential, memory-light)
-# ---------------------------------------------------------------------------
-def _close(raw=None, picked=None, filtered=None) -> None:
-    for obj in (raw, picked, filtered):
-        if obj is None:
-            continue
-        try:
-            obj.close()
-        except Exception:
-            pass
-
-
-def _prepare_recording(path, channels: list[str], extract_labels: bool = True):
-    """Open one recording once; load, crop, select, filter, extract labels.
-
-    Returns a dict ``{"data", "sfreq", "regions", "unmapped"}`` where
-    ``data`` is float64 ``(n_channels, n_times)`` aligned with pattern
-    ``channels``, or ``None`` when the recording is unusable (missing
-    requested channels, no EEG, too short). All underlying raw objects are
-    closed before returning the data array.
-    """
-    raw = ep.load_edf(path, preload=False)
-    picked = None
-    filtered = None
-    try:
-        duration = ep.get_duration(raw)
-        if duration > MAX_SECONDS_PER_RECORDING:
-            raw.crop(tmax=MAX_SECONDS_PER_RECORDING)
-
-        available, missing = pp.match_channel_requests(raw, channels)
-        if missing:
-            logger.warning(
-                "SKIP %s: missing requested channels %s",
-                Path(path).name, missing,
-            )
-            return None
-        picked, _ignored, _missed = pp.select_channels(raw, requested=channels)
-        if picked is None or getattr(picked, "n_times", 0) == 0:
-            return None
-        if not getattr(picked, "preload", False):
-            picked.load_data()
-
-        filtered = pp.filter_eeg(
-            picked, copy=False,
-            low_freq=LOW_FREQ, high_freq=HIGH_FREQ, notch_freq=NOTCH_FREQ,
+    if len(ordered) != 22:
+        logger.warning(
+            "Found %d of the expected 22 bipolar derivations.",
+            len(ordered),
         )
-        sfreq = float(ep.get_sampling_frequency(filtered))
-        data = np.asarray(filtered.get_data(), dtype=np.float64)
 
-        result = {"data": data, "sfreq": sfreq}
-        if extract_labels:
-            regions, unmapped = pp.label_event_regions(filtered)
-            result["regions"] = regions
-            result["unmapped"] = list(unmapped)
-        return result
-    finally:
-        _close(raw, picked, filtered)
+    return ordered
 
 
-def compute_training_stats(files, channels: list[str]):
-    """Per-channel mean/std over TRAINING recordings only (online, memory-light).
+def filter_files_with_channels(files, channels):
+    """Retain recordings containing every requested canonical derivation."""
+    accepted = []
+    dropped = []
 
-    Two-pass approach avoids storing any recording: first pass accumulates
-    sum / sum-of-squares, the caller re-loads files to normalize and segment.
-    Returns ``(mean, std, files_used)`` where ``mean``/``std`` are
-    ``(len(channels),)`` float64 arrays. Raises when no file contributes.
-    """
-    n = len(channels)
-    sums = np.zeros(n, dtype=np.float64)
-    sumsq = np.zeros(n, dtype=np.float64)
-    count = 0
-    files_used = 0
-    for f in files:
-        info = _prepare_recording(f, channels, extract_labels=False)
-        if info is None:
-            continue
-        data = info["data"]
-        sums += data.sum(axis=1)
-        sumsq += (data ** 2).sum(axis=1)
-        count += data.shape[1]
-        files_used += 1
-    if files_used == 0 or count == 0:
+    required = {_canonical_channel(c) for c in channels}
+
+    for path in files:
+        raw = ep.load_edf(path, preload=False)
+
+        try:
+            available = set(_channel_map(raw))
+        finally:
+            raw.close()
+
+        if required.issubset(available):
+            accepted.append(path)
+        else:
+            dropped.append(path)
+
+    return accepted, dropped
+
+
+def _actual_channel_names(raw, canonical_channels):
+    mapping = _channel_map(raw)
+    missing = [
+        name for name in canonical_channels
+        if name not in mapping
+    ]
+
+    if missing:
         raise ValueError(
-            "No training recording contributed usable data; cannot compute "
-            "normalization statistics."
+            f"Missing bipolar derivations: {missing}"
         )
-    mean = sums / count
-    var = np.maximum(sumsq / count - mean ** 2, 0.0)
-    std = np.sqrt(var)
+
+    return [mapping[name] for name in canonical_channels]
+
+
+# ---------------------------------------------------------------------------
+# EDF filtering and chunk reading
+# ---------------------------------------------------------------------------
+
+def _filter_data(data: np.ndarray, sfreq: float) -> np.ndarray:
+    """Apply a Butterworth bandpass filter to a chunk."""
+    data = np.asarray(data, dtype=np.float64)
+
+    nyquist = sfreq / 2.0
+
+    if HIGH_FREQ >= nyquist:
+        raise ValueError(
+            f"High cutoff {HIGH_FREQ} Hz must be below "
+            f"Nyquist frequency {nyquist} Hz."
+        )
+
+    sos = butter(
+        4,
+        [LOW_FREQ, HIGH_FREQ],
+        btype="bandpass",
+        fs=sfreq,
+        output="sos",
+    )
+
+    # Zero-phase filtering. The surrounding context reduces chunk-edge
+    # artifacts, but it does not make chunk filtering mathematically
+    # identical to filtering the entire recording in one operation.
+    return sosfiltfilt(sos, data, axis=1)
+
+
+def _read_filtered_range(
+    raw,
+    actual_channels,
+    start: int,
+    stop: int,
+    sfreq: float,
+):
+    """Read a time range with surrounding context and filter it."""
+    context = max(
+        int(round(FILTER_CONTEXT_SECONDS * sfreq)),
+        1,
+    )
+
+    read_start = max(0, start - context)
+    read_stop = min(raw.n_times, stop + context)
+
+    data = raw.get_data(
+        picks=actual_channels,
+        start=read_start,
+        stop=read_stop,
+    )
+
+    filtered = _filter_data(data, sfreq)
+
+    left = start - read_start
+    right = left + (stop - start)
+
+    return filtered[:, left:right]
+
+
+def _iter_filtered_chunks(raw, actual_channels, sfreq):
+    """Yield filtered chunks without loading the full recording."""
+    chunk_samples = max(
+        1,
+        int(round(CHUNK_SECONDS * sfreq)),
+    )
+
+    for start in range(0, raw.n_times, chunk_samples):
+        stop = min(raw.n_times, start + chunk_samples)
+
+        yield start, _read_filtered_range(
+            raw,
+            actual_channels,
+            start,
+            stop,
+            sfreq,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Normalization statistics
+# ---------------------------------------------------------------------------
+
+def compute_training_stats(files, channels):
+    """Compute per-channel mean/std from training recordings only."""
+    sums = np.zeros(len(channels), dtype=np.float64)
+    sumsq = np.zeros(len(channels), dtype=np.float64)
+
+    sample_count = 0
+    files_used = 0
+    reference_sfreq = None
+
+    for path in files:
+        raw = ep.load_edf(path, preload=False)
+
+        try:
+            actual = _actual_channel_names(raw, channels)
+            sfreq = float(raw.info["sfreq"])
+
+            if reference_sfreq is None:
+                reference_sfreq = sfreq
+            elif not np.isclose(reference_sfreq, sfreq):
+                raise ValueError(
+                    "Training recordings have different sampling rates."
+                )
+
+            for _, chunk in _iter_filtered_chunks(
+                raw, actual, sfreq
+            ):
+                sums += chunk.sum(axis=1)
+                sumsq += np.square(chunk).sum(axis=1)
+                sample_count += chunk.shape[1]
+
+            files_used += 1
+
+        finally:
+            raw.close()
+
+    if sample_count == 0:
+        raise ValueError(
+            "No training samples available for normalization."
+        )
+
+    mean = sums / sample_count
+    variance = np.maximum(
+        sumsq / sample_count - np.square(mean),
+        0.0,
+    )
+    std = np.sqrt(variance)
+
+    std[std < EPS] = 1.0
+
     return mean, std, files_used
+
+
+# ---------------------------------------------------------------------------
+# Annotation-based labeling
+# ---------------------------------------------------------------------------
+
+def _get_intervals(raw, path):
+    """Use EDF annotations and CHB-MIT summary intervals."""
+    seizure, background, unknown, unmapped = (
+        es._get_recording_intervals(
+            raw,
+            recording_path=path,
+        )
+    )
+
+    return seizure, background, unknown, unmapped
+
+
+# ---------------------------------------------------------------------------
+# Feature selection from training recordings only
+# ---------------------------------------------------------------------------
+
+def calculate_training_channel_ranking(
+    training_files,
+    channels,
+):
+    """Calculate channel importance using training recordings only."""
+    feature_parts = []
+    label_parts = []
+
+    for path in training_files:
+        raw = ep.load_edf(path, preload=False)
+
+        try:
+            actual = _actual_channel_names(raw, channels)
+            sfreq = float(raw.info["sfreq"])
+
+            X, y, counts, issues = es.collect_labeled_windows(
+                raw,
+                common_channels=actual,
+                sfreq=sfreq,
+                window_size=WINDOW_SECONDS,
+                overlap=OVERLAP_SECONDS,
+                use_unannotated_as_background=(
+                    USE_UNANNOTATED_AS_BACKGROUND
+                ),
+                recording_path=path,
+            )
+
+            if X is None or y is None:
+                logger.warning(
+                    "No selection windows from %s: %s",
+                    path.name,
+                    issues,
+                )
+                continue
+
+            feature_parts.append(X)
+            label_parts.append(y)
+
+            logger.info(
+                "Selection %s: seizure=%d background=%d",
+                path.name,
+                counts.get("seizure", 0),
+                counts.get("background", 0),
+            )
+
+        finally:
+            raw.close()
+
+    if not feature_parts:
+        raise ValueError(
+            "No labeled training windows available for channel selection."
+        )
+
+    X = np.concatenate(feature_parts, axis=0)
+    y = np.concatenate(label_parts, axis=0)
+
+    if len(np.unique(y)) != 2:
+        raise ValueError(
+            "Training recordings must contain both seizure and "
+            "background windows for channel selection."
+        )
+
+    importance, score_info = es.compute_channel_importance(
+        X,
+        y,
+        channels,
+    )
+
+    ranked = es.rank_channels(importance)
+
+    if len(ranked) < 5:
+        raise ValueError("At least five channels are required.")
+
+    top5 = es.select_top_channels(ranked, 5)
+    top4 = top5[:4]
+
+    extra = {
+        "random_seed": RANDOM_SEED,
+        "selection_scope": "training recordings only",
+        "training_recordings": len(training_files),
+        "training_segments": int(len(y)),
+        "seizure_windows": int((y == 1).sum()),
+        "background_windows": int((y == 0).sum()),
+        "training_recording_names": [
+            Path(f).name for f in training_files
+        ],
+        "candidate_channels": list(channels),
+        "split": "recording-level or subject-level; see experiment config",
+        **score_info,
+    }
+
+    es.save_selection_results(
+        ranked,
+        top5,
+        top4,
+        es.METHOD_DESCRIPTION,
+        extra=extra,
+    )
+
+    es.plot_channel_importance(ranked)
+
+    return ranked, top5, top4
+
+
+# ---------------------------------------------------------------------------
+# Window collection
+# ---------------------------------------------------------------------------
+
+def _select_window_indices(labels, limit, rng):
+    """Limit windows while preserving seizure windows where possible."""
+    labels = np.asarray(labels, dtype=np.int64)
+
+    if limit is None or len(labels) <= limit:
+        return np.arange(len(labels))
+
+    positive = np.flatnonzero(labels == 1)
+    negative = np.flatnonzero(labels == 0)
+
+    if len(positive) >= limit:
+        selected = rng.choice(
+            positive,
+            size=limit,
+            replace=False,
+        )
+    else:
+        remaining = limit - len(positive)
+
+        chosen_negative = rng.choice(
+            negative,
+            size=min(remaining, len(negative)),
+            replace=False,
+        )
+
+        selected = np.concatenate([positive, chosen_negative])
+
+    return np.sort(selected)
 
 
 def collect_split(
     files,
-    channels: list[str],
-    mean: np.ndarray,
-    std: np.ndarray,
-    max_windows: int | None = None,
-    split_name: str = "split",
+    channels,
+    mean,
+    std,
+    max_windows=None,
+    split_name="split",
 ):
-    """Segments + binary labels for a set of recordings (sequential, light).
+    """Build normalized windows in model orientation.
 
-    Normalizes with the supplied TRAINING statistics only (leakage-safe),
-    segments, and labels windows using the real EDF annotations.
-
-    Returns ``(X, y, counts)``:
-      * ``X``: float32 ``(n, timesteps, channels)`` (model orientation)
-      * ``y``: int64 ``(n,)`` in {0, 1}
-      * ``counts``: dict of collection statistics
-    ``X``/``y`` are ``None`` when no window was labeled.
+    Returns X with shape (samples, timesteps, channels).
     """
     if max_windows is None:
         max_windows = MAX_WINDOWS_TRAIN
 
-    X_parts: list[np.ndarray] = []
-    y_parts: list[np.ndarray] = []
+    mean = np.asarray(mean, dtype=np.float64)
+    std = np.asarray(std, dtype=np.float64)
+
+    if mean.shape != (len(channels),):
+        raise ValueError("Mean shape does not match channel count.")
+
+    if std.shape != (len(channels),):
+        raise ValueError("Standard deviation shape does not match channels.")
+
+    if np.any(std <= 0) or not np.all(np.isfinite(std)):
+        raise ValueError("Invalid normalization standard deviations.")
+
+    rng = np.random.default_rng(RANDOM_SEED)
+
+    X_parts = []
+    y_parts = []
+
     counts = {
-        "seizure": 0, "background": 0, "unlabeled": 0,
-        "too_short": 0, "skipped_files": 0, "no_usable_annotations": 0,
+        "seizure": 0,
+        "background": 0,
+        "unlabeled": 0,
+        "skipped_files": 0,
+        "too_short": 0,
+        "no_seizure_intervals": 0,
         "sfreqs": [],
+        "recordings": [],
     }
 
-    for f in files:
-        if len(y_parts) and sum(len(y) for y in y_parts) >= max_windows:
+    total_selected = 0
+
+    for path in files:
+        if max_windows is not None and total_selected >= max_windows:
             break
-        info = _prepare_recording(f, channels, extract_labels=True)
-        if info is None:
-            counts["skipped_files"] += 1
-            continue
 
-        sfreq = info["sfreq"]
-        if counts["sfreqs"] and abs(counts["sfreqs"][-1] - sfreq) > 1e-6:
-            raise ValueError(
-                f"Mixed sampling rates across recordings in split '{split_name}' "
-                f"({counts['sfreqs'][-1]} vs {sfreq} Hz); unsupported in one "
-                "montage. Resort or resample the dataset."
+        raw = ep.load_edf(path, preload=False)
+
+        try:
+            actual = _actual_channel_names(raw, channels)
+            sfreq = float(raw.info["sfreq"])
+
+            if counts["sfreqs"] and not np.isclose(
+                counts["sfreqs"][0], sfreq
+            ):
+                raise ValueError(
+                    f"Mixed sampling rates in {split_name}: "
+                    f"{counts['sfreqs'][0]} and {sfreq} Hz."
+                )
+
+            counts["sfreqs"].append(sfreq)
+
+            seizure_iv, background_iv, unknown_iv, unmapped = (
+                _get_intervals(raw, path)
             )
-        counts["sfreqs"].append(sfreq)
 
-        regions = info["regions"]
-        seizure_iv, background_iv, unknown_iv = es._annotation_intervals(regions)
-        if not seizure_iv and not background_iv:
-            counts["no_usable_annotations"] += 1
-            continue
-
-        data = np.asarray(pp.apply_normalization(info["data"], mean, std))
-        ws = pp._samples_at(sfreq, WINDOW_SECONDS)
-        step = pp._samples_at(sfreq, WINDOW_SECONDS - OVERLAP_SECONDS)
-        n_samples = data.shape[1]
-        if n_samples < ws:
-            counts["too_short"] += 1
-            continue
-        n_total = (n_samples - ws) // step + 1
-        stride = max(1, int(np.ceil(n_total / MAX_WINDOWS_PER_FILE)))
-
-        seg_rows: list[np.ndarray] = []
-        y_rows: list[int] = []
-        for idx in range(0, n_total, stride):
-            s = idx * step
-            onset = s / sfreq
-            offset = (s + ws) / sfreq
-            label = es.label_window(
-                onset, offset, seizure_iv, background_iv, unknown_iv,
-                USE_UNANNOTATED_AS_BACKGROUND,
-            )
-            if label is None:
-                counts["unlabeled"] += 1
+            if not seizure_iv and not USE_UNANNOTATED_AS_BACKGROUND:
+                counts["no_seizure_intervals"] += 1
                 continue
-            seg_rows.append(data[:, s : s + ws])
-            y_rows.append(label)
 
-        if not seg_rows:
-            continue
-        seg = np.stack(seg_rows, axis=0).astype(DTYPE)  # (n, ch, t)
-        seg = np.ascontiguousarray(seg.transpose(0, 2, 1))  # (n, t, ch)
-        X_parts.append(seg)
-        y_parts.append(np.asarray(y_rows, dtype=np.int64))
-        counts["seizure"] += sum(1 for v in y_rows if v == 1)
-        counts["background"] += sum(1 for v in y_rows if v == 0)
+            window_samples = int(round(WINDOW_SECONDS * sfreq))
+            step_samples = int(
+                round((WINDOW_SECONDS - OVERLAP_SECONDS) * sfreq)
+            )
 
-        # free per-file temporaries before moving on
-        del data, seg_rows, y_rows, seg
+            if raw.n_times < window_samples:
+                counts["too_short"] += 1
+                continue
+
+            n_windows = (
+                (raw.n_times - window_samples) // step_samples
+            ) + 1
+
+            file_X = []
+            file_y = []
+
+            # Read and process one window at a time.
+            for index in range(n_windows):
+                start = index * step_samples
+                stop = start + window_samples
+
+                onset = start / sfreq
+                offset = stop / sfreq
+
+                label = es.label_window(
+                    onset,
+                    offset,
+                    seizure_iv,
+                    background_iv,
+                    unknown_iv,
+                    USE_UNANNOTATED_AS_BACKGROUND,
+                )
+
+                if label is None:
+                    counts["unlabeled"] += 1
+                    continue
+
+                window = _read_filtered_range(
+                    raw,
+                    actual,
+                    start,
+                    stop,
+                    sfreq,
+                )
+
+                normalized = (
+                    window - mean[:, np.newaxis]
+                ) / std[:, np.newaxis]
+
+                file_X.append(
+                    normalized.T.astype(DTYPE, copy=False)
+                )
+                file_y.append(label)
+
+            if not file_X:
+                continue
+
+            file_y_array = np.asarray(file_y, dtype=np.int64)
+
+            remaining = (
+                None if max_windows is None
+                else max_windows - total_selected
+            )
+
+            file_limit = MAX_WINDOWS_PER_FILE
+
+            if remaining is not None:
+                file_limit = min(file_limit, remaining)
+
+            chosen = _select_window_indices(
+                file_y_array,
+                file_limit,
+                rng,
+            )
+
+            if len(chosen) == 0:
+                continue
+
+            selected_X = np.stack(
+                [file_X[i] for i in chosen]
+            ).astype(DTYPE, copy=False)
+
+            selected_y = file_y_array[chosen]
+
+            X_parts.append(selected_X)
+            y_parts.append(selected_y)
+
+            total_selected += len(selected_y)
+
+            counts["seizure"] += int((selected_y == 1).sum())
+            counts["background"] += int((selected_y == 0).sum())
+
+            counts["recordings"].append({
+                "file": path.name,
+                "seizure_windows": int((selected_y == 1).sum()),
+                "background_windows": int((selected_y == 0).sum()),
+                "unmapped_annotations": unmapped,
+            })
+
+            del file_X, file_y, selected_X
+
+        finally:
+            raw.close()
 
     if not X_parts:
         return None, None, counts
 
-    X = np.concatenate(X_parts, axis=0)
+    X = np.concatenate(X_parts, axis=0).astype(DTYPE, copy=False)
     y = np.concatenate(y_parts, axis=0)
-    if len(y) > max_windows:
-        X = X[:max_windows]
-        y = y[:max_windows]
-    counts["seizure"] = int((y == 1).sum())
-    counts["background"] = int((y == 0).sum())
+
     return X, y, counts
 
 
-def validate_model_inputs(X, y, num_channels: int, timesteps: int) -> None:
-    """Strict pre-train integrity checks (Section 24):
-    shape, no NaN/Inf, labels binary, both classes present.
-    """
+# ---------------------------------------------------------------------------
+# Selected-channel loading
+# ---------------------------------------------------------------------------
+
+def load_selected_channels(path=None):
+    """Load channel subsets only when their provenance is valid."""
+    if path is None:
+        path = METRICS_DIR / "selected_channels.json"
+
+    path = Path(path)
+
+    if not path.is_file():
+        return None
+
+    try:
+        with path.open(encoding="utf-8") as file:
+            payload = json.load(file)
+    except (OSError, ValueError) as exc:
+        logger.warning("Cannot load channel selection: %s", exc)
+        return None
+
+    top5 = payload.get("top_5")
+    top4 = payload.get("top_4")
+    scope = payload.get("selection_scope")
+
+    if scope != "training recordings only":
+        logger.warning(
+            "Ignoring old channel selection: training-only provenance "
+            "is not established."
+        )
+        return None
+
+    if not isinstance(top5, list) or len(top5) != 5:
+        return None
+
+    if not isinstance(top4, list) or len(top4) != 4:
+        return None
+
+    top5 = [str(c) for c in top5]
+    top4 = [str(c) for c in top4]
+
+    if len(set(top5)) != 5 or len(set(top4)) != 4:
+        return None
+
+    if top4 != top5[:4]:
+        logger.warning("top_4 must be the first four channels of top_5.")
+        return None
+
+    return {"top_5": top5, "top_4": top4}
+
+
+# ---------------------------------------------------------------------------
+# Model validation
+# ---------------------------------------------------------------------------
+
+def validate_model_inputs(
+    X,
+    y,
+    num_channels: int,
+    timesteps: int,
+):
+    """Validate model input dimensions and labels."""
     from model import validate_model_arrays
 
-    validate_model_arrays(X, y, num_channels, timesteps)
-    if not np.isfinite(X).all() or not np.isfinite(y).all():
-        raise ValueError("Non-finite values detected in X/y - pipeline bug.")
+    validate_model_arrays(
+        X,
+        y,
+        num_channels,
+        timesteps,
+    )
+
+    if not np.isfinite(X).all():
+        raise ValueError("X contains NaN or infinite values.")
+
+    if not np.isfinite(y).all():
+        raise ValueError("y contains NaN or infinite values.")
+
     classes = np.unique(y)
+
     if not set(classes.tolist()).issubset({0, 1}):
-        raise ValueError(f"Labels must be binary {0,1}; found {classes.tolist()}.")
+        raise ValueError("Labels must be binary.")
+
     if len(classes) < 2:
         raise ValueError(
-            f"Only one class present ({classes.tolist()}); cannot train a "
-            "binary classifier with a single class."
+            "Both seizure and background classes are required."
         )
-    return None
 
 
 # ---------------------------------------------------------------------------
-# Experiment configuration record (written only at real-run time)
+# Experiment configuration
 # ---------------------------------------------------------------------------
+
 def build_experiment_config(
-    dataset_files: list[str],
-    split: dict,
-    montages: dict,
-    preprocessing: dict,
-    training: dict,
-    threshold: float = 0.5,
-    seed: int = RANDOM_SEED,
-) -> dict:
-    """Assemble the reproducible experiment configuration payload."""
+    dataset_files,
+    split,
+    montages,
+    preprocessing,
+    training,
+    threshold=0.5,
+    seed=RANDOM_SEED,
+):
+    """Build a reproducible experiment configuration."""
     return {
         "dataset": {
             "edf_files": [str(f) for f in dataset_files],
             "split_method": split.get("description"),
-            "train_recordings": [str(f) for f in split.get("train", [])],
-            "val_recordings": [str(f) for f in split.get("val", [])],
-            "test_recordings": [str(f) for f in split.get("test", [])],
+            "train_recordings": [
+                str(f) for f in split.get("train", [])
+            ],
+            "val_recordings": [
+                str(f) for f in split.get("val", [])
+            ],
+            "test_recordings": [
+                str(f) for f in split.get("test", [])
+            ],
         },
         "montages": montages,
         "preprocessing": preprocessing,
@@ -481,16 +889,32 @@ def build_experiment_config(
             "shared CNN-BiLSTM: Conv1D(32,k5)->BN->ReLU->MaxPool->"
             "Conv1D(64,k3)->BN->ReLU->BiLSTM(32)->Dropout->Dense(1,sigmoid)"
         ),
-        "data_variable": "only real EDF annotations; unlabeled windows excluded",
+        "labeling": {
+            "source": "CHB-MIT summary seizure intervals and EDF annotations",
+            "unannotated_as_background": (
+                USE_UNANNOTATED_AS_BACKGROUND
+            ),
+            "warning": (
+                "Unannotated intervals used as background are weak labels, "
+                "not independently verified normal EEG."
+            ),
+        },
+        "generalization_limit": (
+            "Recording-level evaluation within one subject; "
+            "subject-independent generalization is not established."
+        ),
     }
 
 
-def save_experiment_config(payload: dict, path=None) -> Path:
-    """Write ``results/metrics/experiment_config.json`` from a real run."""
+def save_experiment_config(payload, path=None):
+    """Save experiment configuration."""
     if path is None:
         path = METRICS_DIR / "experiment_config.json"
+
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2)
+
+    with path.open("w", encoding="utf-8") as file:
+        json.dump(payload, file, indent=2)
+
     return path
