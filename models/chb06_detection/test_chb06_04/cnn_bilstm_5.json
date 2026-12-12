@@ -1,0 +1,68 @@
+{
+  "task": "seizure detection (not early prediction)",
+  "channels": [
+    "F3-C3",
+    "FZ-CZ",
+    "FT9-FT10",
+    "F4-C4",
+    "CZ-PZ"
+  ],
+  "mean": [
+    2.623115632277206e-10,
+    3.8787131819659645e-09,
+    1.4977253769897279e-09,
+    -6.443944480415266e-10,
+    3.0126583266898515e-09
+  ],
+  "std": [
+    0.00011530392405265457,
+    0.00012451677427243436,
+    5.954044936187201e-05,
+    0.00011191097970851175,
+    0.0001055192699006816
+  ],
+  "preprocessing": {
+    "sfreq_hz": 256.0,
+    "filter": "4th-order Butterworth band-pass, zero-phase (sosfiltfilt)",
+    "low_freq_hz": 0.5,
+    "high_freq_hz": 40.0,
+    "notch_hz": null,
+    "chunk_seconds": 60.0,
+    "filter_context_seconds": 5.0,
+    "window_seconds": 10.0,
+    "overlap_seconds": 5.0,
+    "normalization": "per-channel z-score, training statistics only"
+  },
+  "threshold": 0.5,
+  "training": {
+    "recordings": [
+      "chb06_01.edf"
+    ],
+    "held_out": [
+      "chb06_04.edf",
+      "chb06_02.edf"
+    ],
+    "epochs": 10,
+    "batch_size": 8,
+    "seed": 42,
+    "trained_at_utc": "2026-12-12T10:53:00.695150+00:00",
+    "windows": {
+      "seizure": 47,
+      "background": 953,
+      "sfreq": 256.0,
+      "recordings": [
+        {
+          "file": "chb06_01.edf",
+          "seizure_events": 3,
+          "seizure_windows": 47,
+          "background_windows": 953
+        }
+      ]
+    },
+    "class_weights": {
+      "0": 0.5246589716684156,
+      "1": 10.638297872340425
+    }
+  },
+  "model_sha256": "e81f34459d83c342cb68c4dd40e7206a4dfee1d9fe30d312b7fca5d6e71d8431"
+}

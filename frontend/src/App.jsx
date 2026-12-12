@@ -6,24 +6,25 @@ import {
   getMetrics,
   predictEEG,
 } from './api.js';
+import ProbabilityTimeline, { formatTime } from './ProbabilityTimeline.jsx';
 
 const CONFIG_OPTIONS = [
   {
     value: '22',
     label: '22 Channels',
-    sub: 'Full 10-20 Reference Montage',
+    sub: 'Full CHB-MIT bipolar montage',
     tag: 'Baseline',
   },
   {
     value: '5',
     label: '5 Channels',
-    sub: 'ANOVA Data-Driven Subset',
+    sub: 'Top-5 by ANOVA ranking',
     tag: 'Top-5',
   },
   {
     value: '4',
     label: '4 Channels',
-    sub: 'Compact Optimal Subset',
+    sub: 'Top-4 by ANOVA ranking',
     tag: 'Top-4',
   },
 ];
@@ -52,10 +53,7 @@ function fmtMetric(value) {
 }
 
 function fmtPercent(value) {
-  if (value === null || value === undefined) return null;
-  const n = Number(value);
-  if (!Number.isFinite(n)) return null;
-  return `${(n * 100).toFixed(2)}%`;
+  return value === null || value === undefined ? 'NA' : `${(value * 100).toFixed(1)}%`;
 }
 
 export default function App() {
@@ -71,7 +69,6 @@ export default function App() {
   const [config, setConfig] = useState('22');
 
   const [analyzing, setAnalyzing] = useState(false);
-  const [analysisStep, setAnalysisStep] = useState(0);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
 
@@ -166,13 +163,8 @@ export default function App() {
     }
     inflight.current = true;
     setAnalyzing(true);
-    setAnalysisStep(1);
     setError(null);
     setResult(null);
-
-    // Simulate multi-stage visual loader steps for better UX
-    const t1 = setTimeout(() => setAnalysisStep(2), 600);
-    const t2 = setTimeout(() => setAnalysisStep(3), 1200);
 
     try {
       const data = await predictEEG(file, config);
@@ -180,18 +172,13 @@ export default function App() {
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Analysis failed.');
     } finally {
-      clearTimeout(t1);
-      clearTimeout(t2);
       inflight.current = false;
       setAnalyzing(false);
-      setAnalysisStep(0);
     }
   }
 
   const online = backend.state === 'online';
-  const probability = result && result.probability !== undefined ? result.probability : null;
-  const probFormatted = fmtPercent(probability);
-  const isSeizure = result && String(result.prediction).toLowerCase().includes('seizure') && !String(result.prediction).toLowerCase().includes('non');
+  const isSeizure = result && result.prediction === 'seizure';
 
   const channelsUsed = Array.isArray(result && result.channels_used)
     ? result.channels_used.join(', ')
@@ -211,7 +198,7 @@ export default function App() {
           <div className="title-area">
             <h1>NeuroSelect</h1>
             <p>
-              <span>EEG Seizure Prediction Engine</span>
+              <span>EEG Seizure Detection Prototype</span>
               <span className="model-tag">CNN-BiLSTM</span>
             </p>
           </div>
@@ -304,7 +291,7 @@ export default function App() {
                 <button
                   type="button"
                   className="btn-remove-file"
-                  onClick={() => setFile(null)}
+                  onClick={() => handleFile(null)}
                   disabled={analyzing}
                   title="Remove file"
                 >
@@ -314,32 +301,14 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Dynamic Waveform Visual Feedback */}
-              <div className="eeg-preview-box">
-                <div className="eeg-preview-header">
-                  <span>RECORDING SIGNAL PREVIEW</span>
-                  <span>256 Hz | RAW EEG</span>
-                </div>
-                <svg className="eeg-waveform-svg" viewBox="0 0 500 40" preserveAspectRatio="none">
-                  <path
-                    d="M0 20 Q 25 5, 50 20 T 100 20 T 150 35 T 200 10 T 250 20 T 300 25 T 350 15 T 400 30 T 450 10 T 500 20"
-                    fill="none"
-                    stroke="#38bdf8"
-                    strokeWidth="1.5"
-                    opacity="0.85"
-                  />
-                  <path
-                    d="M0 20 Q 20 30, 60 15 T 120 25 T 180 10 T 240 30 T 300 15 T 360 20 T 420 35 T 480 15 T 500 20"
-                    fill="none"
-                    stroke="#8b5cf6"
-                    strokeWidth="1"
-                    opacity="0.5"
-                  />
-                </svg>
-              </div>
             </div>
           )}
 
+          {online && !backend.info.modelReady && (
+            <p className="field-error" style={{ color: '#a83243', fontSize: '13px', marginTop: '8px' }}>
+              The trained models are not available on the backend, so recordings cannot be analyzed.
+            </p>
+          )}
           {fileError && <p className="field-error" style={{ color: '#f43f5e', fontSize: '13px', marginTop: '8px' }}>{fileError}</p>}
 
           {/* Configuration Selection */}
@@ -369,12 +338,12 @@ export default function App() {
             type="button"
             className="btn-analyze"
             onClick={onAnalyze}
-            disabled={analyzing || !online || !file}
+            disabled={analyzing || !online || !backend.info.modelReady || !file}
           >
             {analyzing ? (
               <>
                 <span className="pulse-loader" style={{ width: '20px', height: '20px', borderWidth: '2px' }} />
-                <span>Running Pipeline...</span>
+                <span>Analyzing...</span>
               </>
             ) : (
               <>
@@ -392,7 +361,6 @@ export default function App() {
           <div className="card-title">
             <span>Inference Output</span>
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <activity width="20" height="20" />
               <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
             </svg>
           </div>
@@ -403,7 +371,7 @@ export default function App() {
                 <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
               </svg>
               <p>No analysis yet</p>
-              <span style={{ fontSize: '12px' }}>Upload an EDF file and click "Analyze EEG Recording" to view model inference predictions.</span>
+              <span style={{ fontSize: '12px' }}>Upload an EDF file and click "Analyze EEG Recording" to run the seizure detector on it.</span>
             </div>
           )}
 
@@ -416,9 +384,7 @@ export default function App() {
               </div>
               <div className="analyzing-text">Analyzing Recording Signals</div>
               <div className="analyzing-sub">
-                {analysisStep === 1 && '▶ Preprocessing: Band-pass filter (0.5–40 Hz)...'}
-                {analysisStep === 2 && '▶ Segmenting 10s sliding windows...'}
-                {analysisStep === 3 && '▶ Evaluating CNN-BiLSTM Feature Representations...'}
+                Uploading, filtering and scoring every 10 s window. A 4-hour recording can take several minutes.
               </div>
             </div>
           )}
@@ -426,26 +392,51 @@ export default function App() {
           {result && (
             <div className="prediction-container">
               <div className="prediction-badge-box">
-                <div className="prediction-label">Prediction Outcome</div>
+                <div className="prediction-label">Detector Output</div>
                 <div className={`prediction-status ${isSeizure ? 'seizure' : 'normal'}`}>
-                  {isSeizure ? 'SEIZURE PREDICTED' : 'NON-SEIZURE DETECTED'}
+                  {isSeizure ? 'SEIZURE DETECTED' : 'NO SEIZURE DETECTED'}
                 </div>
-
-                {probability !== null && (
-                  <div className="prob-meter-box">
-                    <div className="prob-meter-labels">
-                      <span>Seizure Risk Index</span>
-                      <span style={{ fontWeight: '700', fontFamily: 'var(--font-mono)' }}>{probFormatted}</span>
-                    </div>
-                    <div className="prob-bar-track">
-                      <div
-                        className={`prob-bar-fill ${isSeizure ? 'seizure' : 'normal'}`}
-                        style={{ width: `${Math.min(Math.max(probability * 100, 5), 100)}%` }}
-                      />
-                    </div>
-                  </div>
-                )}
+                <p className="prediction-note">
+                  {result.segments_flagged} of {result.segments_analyzed} windows scored at or above the {result.threshold} threshold, forming {result.detections.length} detection(s).
+                  Detections can be false alarms; see the measured rates below.
+                </p>
               </div>
+
+              {result.identical_training_recording && (
+                <div className="alert-banner" role="note">
+                  This file is {result.identical_training_recording}, which this model was trained on. The result does not show how it performs on new data.
+                </div>
+              )}
+
+              <ProbabilityTimeline
+                starts={result.window_starts}
+                probabilities={result.window_probabilities}
+                windowSeconds={result.window_seconds}
+                duration={result.duration_seconds}
+                threshold={result.threshold}
+                detections={result.detections}
+              />
+
+              {result.detections.length > 0 && (
+                <div className="table-container detections-table">
+                  <table className="metrics-table">
+                    <thead>
+                      <tr><th>Detection</th><th>Start</th><th>End</th><th>Windows</th><th>Max score</th></tr>
+                    </thead>
+                    <tbody>
+                      {result.detections.map((d, i) => (
+                        <tr key={d.start}>
+                          <td>{i + 1}</td>
+                          <td>{formatTime(d.start)}</td>
+                          <td>{formatTime(d.end)}</td>
+                          <td>{d.windows}</td>
+                          <td>{d.max_probability.toFixed(3)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
 
               <div className="details-list">
                 {result.configuration !== undefined && (
@@ -454,15 +445,21 @@ export default function App() {
                     <span className="detail-val">{result.configuration} Channels</span>
                   </div>
                 )}
-                {result.segments_analyzed !== undefined && (
-                  <div className="detail-row">
-                    <span className="detail-key">Segments Analyzed</span>
-                    <span className="detail-val">{result.segments_analyzed} windows</span>
-                  </div>
-                )}
+                <div className="detail-row">
+                  <span className="detail-key">Highest window score</span>
+                  <span className="detail-val">{fmtMetric(result.probability)}</span>
+                </div>
+                <div className="detail-row">
+                  <span className="detail-key">Recording length</span>
+                  <span className="detail-val">{formatTime(result.duration_seconds)}</span>
+                </div>
+                <div className="detail-row">
+                  <span className="detail-key">Model trained on</span>
+                  <span className="detail-val">{result.trained_on.join(', ')}</span>
+                </div>
                 {channelsUsed && (
                   <div className="detail-row">
-                    <span className="detail-key">Channels Selected</span>
+                    <span className="detail-key">Channels used</span>
                     <span className="detail-val" style={{ fontSize: '12px' }}>{channelsUsed}</span>
                   </div>
                 )}
@@ -478,61 +475,105 @@ export default function App() {
         {/* Research Comparison Table */}
         <section className="card card-full">
           <div className="card-title">
-            <span>22 vs 5 vs 4 — Research Benchmark Matrix</span>
-            <span style={{ fontSize: '12px', color: 'var(--text-muted)', fontWeight: 'normal' }}>Validation Metrics on Holdout Split</span>
+            <span>22 vs 5 vs 4 Channels: Measured Detection Results</span>
+            <span style={{ fontSize: '12px', color: 'var(--text-muted)', fontWeight: 'normal' }}>CHB-MIT chb06, held-out recordings, one subject</span>
           </div>
 
           {metricsUnavailable ? (
             <div style={{ padding: '20px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '14px' }}>
-              <p style={{ margin: 0 }}>Metrics unavailable in current environment state.</p>
-              <span style={{ fontSize: '12px', color: 'var(--text-dim)' }}>
-                Run Phase 6 training (<code style={{ color: 'var(--accent-cyan)' }}>scripts/run_experiment.py</code>) after adding dataset recordings to populate validation benchmark metrics.
+              <p style={{ margin: 0 }}>No measured results are available.</p>
+              <span style={{ fontSize: '12px' }}>
+                Run <code>scripts/run_experiment.py</code> to produce them.
               </span>
             </div>
           ) : (
-            <div className="table-container">
-              <table className="metrics-table">
-                <thead>
-                  <tr>
-                    <th>Configuration</th>
-                    <th>Accuracy</th>
-                    <th>Precision</th>
-                    <th>Recall</th>
-                    <th>Specificity</th>
-                    <th>F1 Score</th>
-                    <th>ROC-AUC</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {metrics.rows.map((row) => (
-                    <tr key={String(row.configuration)}>
-                      <td>
-                        <span className="config-badge">{row.configuration} Channels</span>
-                      </td>
-                      <td>{fmtMetric(row.accuracy)}</td>
-                      <td>{fmtMetric(row.precision)}</td>
-                      <td>{fmtMetric(row.recall)}</td>
-                      <td>{fmtMetric(row.specificity)}</td>
-                      <td>{fmtMetric(row.f1)}</td>
-                      <td>{fmtMetric(row.roc_auc)}</td>
+            <>
+              <div className="table-container">
+                <table className="metrics-table">
+                  <thead>
+                    <tr>
+                      <th>Configuration</th>
+                      <th>Seizures detected</th>
+                      <th>Time in alarm</th>
+                      <th>False alarms / hour</th>
+                      <th>Window recall</th>
+                      <th>Window precision</th>
+                      <th>Specificity</th>
+                      <th>F1</th>
+                      <th>Accuracy</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {metrics.rows.map((row) => (
+                      <tr key={row.configuration}>
+                        <td><span className="config-badge">{row.configuration} Channels</span></td>
+                        <td>{row.seizures_detected} of {row.seizures_total}</td>
+                        <td>{fmtPercent(row.alarm_time_fraction)}</td>
+                        <td>{fmtMetric(row.false_alarms_per_hour)}</td>
+                        <td>{fmtMetric(row.recall)}</td>
+                        <td>{fmtMetric(row.precision)}</td>
+                        <td>{fmtMetric(row.specificity)}</td>
+                        <td>{fmtMetric(row.f1)}</td>
+                        <td>{fmtMetric(row.accuracy)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <p className="table-note">
+                Read seizures detected together with time in alarm: a detector that alarms half of the time overlaps most seizures by chance.
+                Accuracy is also misleading here: {metrics.rows[0].negative_samples} of {metrics.rows[0].test_samples} windows are background, so a detector that never fires would score {fmtMetric(metrics.rows[0].negative_samples / metrics.rows[0].test_samples)}.
+              </p>
+              <details className="breakdown">
+                <summary>Results per held-out recording</summary>
+                <div className="table-container">
+                  <table className="metrics-table">
+                    <thead>
+                      <tr>
+                        <th>Configuration</th>
+                        <th>Recording</th>
+                        <th>Seizures detected</th>
+                        <th>Time in alarm</th>
+                        <th>False alarms / hour</th>
+                        <th>Specificity</th>
+                        <th>ROC-AUC</th>
+                        <th>Average precision</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {metrics.perRecording.map((row) => {
+                        const [fold, recording] = row.scope.split(' | ');
+                        return (
+                          <tr key={`${row.configuration}-${row.scope}`}>
+                            <td>{row.configuration} channels</td>
+                            <td>{recording} (fold {fold})</td>
+                            <td>{row.seizures_total ? `${row.seizures_detected} of ${row.seizures_total}` : 'no seizures'}</td>
+                            <td>{fmtPercent(row.alarm_time_fraction)}</td>
+                            <td>{fmtMetric(row.false_alarms_per_hour)}</td>
+                            <td>{fmtMetric(row.specificity)}</td>
+                            <td>{fmtMetric(row.roc_auc)}</td>
+                            <td>{fmtMetric(row.average_precision)}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            </>
           )}
         </section>
 
         {/* Selected Electrodes Explorer */}
         <section className="card card-full">
           <div className="card-title">
-            <span>Optimal Electrode Selections</span>
-            <span style={{ fontSize: '12px', color: 'var(--text-muted)', fontWeight: 'normal' }}>ANOVA Feature Discriminability Ranking</span>
+            <span>Selected Channels of the Served Models</span>
+            <span style={{ fontSize: '12px', color: 'var(--text-muted)', fontWeight: 'normal' }}>Mean ANOVA F ranking, training recording only</span>
           </div>
 
           {channelsUnavailable ? (
             <div style={{ padding: '16px', color: 'var(--text-muted)', fontSize: '14px' }}>
-              Phase 4 channel rankings have not been executed yet (<code style={{ color: 'var(--accent-cyan)' }}>selected_channels.json</code> absent).
+              No channel selection is available from the backend.
             </div>
           ) : (
             <div className="channel-grid">
@@ -571,11 +612,18 @@ export default function App() {
               </div>
             </div>
           )}
+          {channels && channels.selectionByFold.length > 0 && (
+            <p className="table-note">
+              The selection depends on the training recording:{' '}
+              {channels.selectionByFold.map((s) => `${s.trainedOn.join(', ')} gives ${s.top5.join(', ')}`).join('; ')}.
+              It is not evidence of universally optimal electrodes.
+            </p>
+          )}
         </section>
       </main>
 
       <footer className="footer">
-        <p>NeuroSelect AI Research Prototype • Leakage-Safe Real-Data EEG Pipeline • Not a Clinical Diagnostic Device</p>
+        <p>NeuroSelect research prototype • Detects seizures in recorded EEG; does not predict them in advance • Not a clinical diagnostic device</p>
       </footer>
     </div>
   );

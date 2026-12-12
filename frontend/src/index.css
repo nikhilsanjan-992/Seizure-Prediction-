@@ -406,28 +406,78 @@ body::after {
   background: rgba(244, 63, 94, 0.1);
 }
 
-/* EEG Canvas Preview */
-.eeg-preview-box {
-  margin-top: 14px;
-  background: #f1eee5;
-  border: 1px solid rgba(56, 189, 248, 0.2);
-  border-radius: var(--radius-md);
-  padding: 12px;
-  position: relative;
+/* Model score timeline */
+.timeline-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-main);
 }
 
-.eeg-preview-header {
-  display: flex;
-  justify-content: space-between;
+.timeline svg {
+  display: block;
+}
+
+.timeline-grid {
+  stroke: var(--border-subtle);
+}
+
+.timeline-tick {
+  fill: var(--text-muted);
   font-size: 11px;
-  font-family: var(--font-mono);
-  color: var(--accent-cyan);
-  margin-bottom: 6px;
 }
 
-.eeg-waveform-svg {
-  width: 100%;
-  height: 48px;
+.timeline-threshold {
+  stroke: var(--text-muted);
+  stroke-dasharray: 4 4;
+}
+
+.timeline-detection {
+  fill: var(--status-offline);
+  opacity: 0.16;
+}
+
+.timeline-line {
+  fill: none;
+  stroke: var(--accent-cyan);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+
+.timeline-crosshair {
+  stroke: var(--text-dim);
+}
+
+.timeline-dot {
+  fill: var(--accent-cyan);
+  stroke: var(--bg-card);
+  stroke-width: 2;
+}
+
+.timeline-readout,
+.table-note,
+.prediction-note {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.table-note {
+  margin-top: 12px;
+}
+
+.detections-table {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.breakdown {
+  margin-top: 16px;
+}
+
+.breakdown summary {
+  cursor: pointer;
+  font-size: 13.5px;
+  color: var(--accent-cyan);
+  margin-bottom: 10px;
 }
 
 /* Configuration Grid Cards */
@@ -654,41 +704,6 @@ body::after {
   text-shadow: 0 0 16px rgba(244, 63, 94, 0.4);
 }
 
-/* Probability Bar */
-.prob-meter-box {
-  margin-top: 12px;
-}
-
-.prob-meter-labels {
-  display: flex;
-  justify-content: space-between;
-  font-size: 12px;
-  color: var(--text-muted);
-  margin-bottom: 6px;
-}
-
-.prob-bar-track {
-  height: 8px;
-  background: rgba(255, 255, 255, 0.08);
-  border-radius: var(--radius-full);
-  overflow: hidden;
-  position: relative;
-}
-
-.prob-bar-fill {
-  height: 100%;
-  border-radius: var(--radius-full);
-  transition: width 0.8s cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-.prob-bar-fill.normal {
-  background: linear-gradient(90deg, #10b981, #34d399);
-}
-
-.prob-bar-fill.seizure {
-  background: linear-gradient(90deg, #f43f5e, #fb7185);
-}
-
 /* Data Table List */
 .details-list {
   display: flex;
@@ -699,6 +714,7 @@ body::after {
 .detail-row {
   display: flex;
   justify-content: space-between;
+  gap: 24px;
   align-items: center;
   padding-bottom: 10px;
   border-bottom: 1px solid var(--border-subtle);
@@ -710,6 +726,7 @@ body::after {
 }
 
 .detail-key {
+  flex-shrink: 0;
   color: var(--text-muted);
 }
 
@@ -865,16 +882,6 @@ body::after {
 .config-tile.selected {
   background: #f0edf6;
   border-color: var(--accent-indigo);
-}
-.eeg-preview-box {
-  background: #f1eee5;
-  border-color: #d7e5e2;
-}
-.eeg-preview-header {
-  color: #087e8b;
-}
-.prob-bar-track {
-  background: #e9e5dc;
 }
 .metrics-table th {
   background: #f2efe7;

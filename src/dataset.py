@@ -1,15 +1,18 @@
 
 """NeuroSelect Phase 6: leakage-aware EEG dataset preparation.
 
-- Splits EDF recordings before feature selection.
-- Uses CHB-MIT summary seizure intervals.
-- Uses the verified bipolar derivation names.
-- Calculates channel importance from training recordings only.
-- Calculates normalization statistics from training recordings only.
-- Reads EDF data in chunks instead of loading complete recordings.
-- Preserves seizure windows when applying dataset limits.
+Task: seizure DETECTION (is a seizure happening in this window?). Nothing here
+labels preictal data, so nothing here supports early prediction.
 
-Important: unannotated periods are treated as background only because
+- Splits EDF recordings before channel selection, normalization or windowing.
+- Uses CHB-MIT summary seizure intervals and bipolar derivation names.
+- Fits channel importance and normalization on training recordings only.
+- Reads EDF data in chunks instead of loading complete recordings.
+
+RecordingReader is the only place where EEG is filtered, ordered and
+normalized. Training, evaluation and the FastAPI backend all use it.
+
+Important: unannotated periods are treated as background because
 USE_UNANNOTATED_AS_BACKGROUND is explicitly enabled. This is weak labeling,
 not independently verified clinical normal EEG.
 """
@@ -25,11 +28,11 @@ import numpy as np
 from scipy.signal import butter, sosfiltfilt
 
 try:
-    from config import METRICS_DIR, RAW_DATA_DIR
+    from config import EXPERIMENT_RESULTS_DIR, METRICS_DIR
 except ImportError:
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from config import METRICS_DIR, RAW_DATA_DIR
+    from config import EXPERIMENT_RESULTS_DIR, METRICS_DIR
 
 import eeg_pipeline as ep
 import electrode_selection as es
@@ -51,17 +54,85 @@ WINDOW_SECONDS = pp.DEFAULT_WINDOW_SECONDS
 OVERLAP_SECONDS = pp.DEFAULT_OVERLAP_SECONDS
 
 CHUNK_SECONDS = 60.0
-FILTER_CONTEXT_SECONDS = 2.0
+FILTER_CONTEXT_SECONDS = 5.0
 
+# Training only. Evaluation always scores every window of a held-out recording,
+# because subsampling the background would distort precision and false alarms.
 MAX_WINDOWS_PER_FILE = 1000
 MAX_WINDOWS_TRAIN = 2000
-MAX_WINDOWS_VAL = 500
-MAX_WINDOWS_TEST = 500
+
+# Training only: seizures last 12-20 s, so the 5 s evaluation grid yields just
+# 2-4 windows each. Training windows over a seizure are taken every second.
+# They are real, heavily overlapping samples - not additional seizures.
+TRAIN_SEIZURE_STRIDE_SECONDS = 1.0
 
 USE_UNANNOTATED_AS_BACKGROUND = True
 
 DTYPE = np.float32
+
+SELECTION_SCOPE = "training recordings only"
 EPS = 1e-12
+
+# Published in https://physionet.org/files/chbmit/1.0.0/SHA256SUMS.txt
+# (checked 2026-12-12). Add entries when more recordings are downloaded.
+PHYSIONET_SHA256 = {
+    "chb06_01.edf":
+        "ce4499133ba1353546591eb6f47909f04f1670d61bfee8bcd7de56b9f648b5da",
+    "chb06_02.edf":
+        "72bc993bbc64fd67908c23a2250f709ca4a108820096edc3f6329189ca0d7287",
+    "chb06_04.edf":
+        "ce36a3a504a72538df227d1467fec9c2c02a2076542370fa5d49c08ef9c74f95",
+    "chb06_03.edf":
+        "986c2acc933507158fd5eab25977b9327d0bf875db5d3c3f2cd4f8d8c0fcc5b9",
+    "chb06_05.edf":
+        "bda445c2df4e9afe978cb36a8d36d525888637b3377b77bc55bc7fc5cc0665f2",
+    "chb06_06.edf":
+        "316f4096a834196ab68f5047ad2025f405bfec797da8d5c367bc548eaf09bac1",
+    "chb06_07.edf":
+        "cc78e56110455a3f6f7d9287cd2b6b94a1a1345e77e01ccee0ef95d86eaced76",
+    "chb06_09.edf":
+        "23483bba15edf2092acd668ccbba0d2b2391eabe92ebdc3242e9acb76a7ac539",
+    "chb06_10.edf":
+        "643a86fca6f279eee246b65f3c598876ec0039266ba863c6378f9486dae4e4f9",
+    "chb06_13.edf":
+        "258b1705c59ca84cd14670fc85242e40785a7cc51782bbf8ec977388564f6070",
+    "chb06_14.edf":
+        "15a433a0bd551c373dda829f5d909e97f5239a2954121edca8b7ac62c795dd71",
+    "chb06_15.edf":
+        "aac54b447197564b3ef19c181eea2ff16cfe106da8a9aa28c5e0b8377a18c45c",
+    "chb06_16.edf":
+        "efb4b7a7ee9bea8b0eabb700510e7b2f30d2e7cf6f72130a9c0a6a36d6231805",
+    "chb06_17.edf":
+        "4882e56749d5d502545d2ef89cebcee259562f59e839507bfbaeecb8b3dbb775",
+    "chb06_18.edf":
+        "e13e90b40c8f5241e3ccd8ab365d6fd0c770c5082c75263b0d1fda41cfa2b5ac",
+    "chb06_24.edf":
+        "3859e143178cc51bdc636f81b8c25cda23eb763eadaa14ca9b1ff4cdb3e6b378",
+}
+
+# Recordings of the original experiment (results/chb06_detection). Listed
+# explicitly so that adding EDF files to Data/Raw cannot change it.
+ORIGINAL_RECORDINGS = ("chb06_01.edf", "chb06_02.edf", "chb06_04.edf")
+
+# Split of the improved experiment (results/chb06_improved), fixed on
+# 2026-12-12 before any of the added recordings had been opened.
+#
+# Development: every setting is chosen by leave-recordings-out validation over
+# these folds. Each fold validates on one seizure recording plus seizure-free
+# recordings and trains on all other development recordings.
+DEVELOPMENT_FOLDS = {
+    "val_chb06_01": ("chb06_01.edf", "chb06_02.edf", "chb06_07.edf"),
+    "val_chb06_04": ("chb06_04.edf", "chb06_03.edf"),
+    "val_chb06_09": ("chb06_09.edf", "chb06_05.edf"),
+    "val_chb06_10": ("chb06_10.edf", "chb06_06.edf"),
+}
+
+# Final test: scored once, after every setting is fixed. Never used to train,
+# normalize, select channels, pick a threshold or compare variants.
+FINAL_TEST_RECORDINGS = (
+    "chb06_13.edf", "chb06_14.edf", "chb06_15.edf", "chb06_16.edf",
+    "chb06_17.edf", "chb06_18.edf", "chb06_24.edf",
+)
 
 # Canonical bipolar derivations expected in the CHB06 montage.
 EXPECTED_BIPOLAR_CHANNELS = [
@@ -95,8 +166,34 @@ EXPECTED_BIPOLAR_CHANNELS = [
 # ---------------------------------------------------------------------------
 
 def discover_dataset() -> list[Path]:
-    """Discover EDF recordings."""
-    return sorted(Path(p) for p in pp.discover_edf_files())
+    """Recordings of the original experiment that are present on disk."""
+    return sorted(
+        Path(p) for p in ep.discover_edf_files()
+        if Path(p).name in ORIGINAL_RECORDINGS
+    )
+
+
+def development_folds() -> list[dict]:
+    """Train/validation files of the improved experiment.
+
+    Raises if a development recording is missing. Final test recordings are
+    never returned here.
+    """
+    present = {Path(p).name: Path(p) for p in ep.discover_edf_files()}
+    names = [n for fold in DEVELOPMENT_FOLDS.values() for n in fold]
+    missing = [n for n in names if n not in present]
+
+    if missing:
+        raise FileNotFoundError(f"Missing development recordings: {missing}")
+
+    return [
+        {
+            "name": fold,
+            "train": [present[n] for n in sorted(names) if n not in held_out],
+            "validation": [present[n] for n in held_out],
+        }
+        for fold, held_out in DEVELOPMENT_FOLDS.items()
+    ]
 
 
 def split_recordings(
@@ -187,6 +284,53 @@ def split_recordings(
         files[n_train + n_val:],
         "recording-level split; one-subject generalization only",
     )
+
+
+def recording_seizures(path) -> list[tuple[float, float]]:
+    """Return the annotated seizure intervals of one recording."""
+    raw = ep.load_edf(path, preload=False)
+
+    try:
+        return _get_intervals(raw, path)[0]
+    finally:
+        raw.close()
+
+
+def build_evaluation_folds(edf_files) -> list[dict]:
+    """Leave-one-seizure-recording-out folds.
+
+    Each fold holds out one seizure-containing recording and trains on the
+    other seizure-containing recordings. Recordings without seizures are never
+    trained on; they are scored only to measure false alarms.
+
+    There is deliberately no validation split: with so few seizure recordings,
+    a validation recording would either contain no seizure (as chb06_02 does
+    not) or remove a seizure recording from training. Epochs and threshold
+    must therefore be fixed in advance.
+
+    Folds are ordered so that the first one tests on the latest recording.
+    """
+    files = sorted(Path(f) for f in edf_files)
+    seizures = {f: recording_seizures(f) for f in files}
+    with_seizures = [f for f in files if seizures[f]]
+    background_only = [f for f in files if not seizures[f]]
+
+    if len(with_seizures) < 2:
+        raise ValueError(
+            "At least two seizure-containing recordings are required to "
+            f"train and test on different ones; found {len(with_seizures)}."
+        )
+
+    return [
+        {
+            "name": f"test_{held_out.stem}",
+            "train": [f for f in with_seizures if f != held_out],
+            "test": held_out,
+            "background_test": list(background_only),
+            "seizures": {f.name: seizures[f] for f in files},
+        }
+        for held_out in reversed(with_seizures)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -437,119 +581,111 @@ def _get_intervals(raw, path):
 
 
 # ---------------------------------------------------------------------------
-# Feature selection from training recordings only
+# Window grid, labels and the shared preprocessing reader
 # ---------------------------------------------------------------------------
 
-def calculate_training_channel_ranking(
-    training_files,
-    channels,
-):
-    """Calculate channel importance using training recordings only."""
-    feature_parts = []
-    label_parts = []
+def window_starts(n_times: int, sfreq: float, stride_seconds=None):
+    """Start samples of every full window in a recording."""
+    if stride_seconds is None:
+        stride_seconds = WINDOW_SECONDS - OVERLAP_SECONDS
 
-    for path in training_files:
-        raw = ep.load_edf(path, preload=False)
+    window = int(round(WINDOW_SECONDS * sfreq))
+    stride = int(round(stride_seconds * sfreq))
 
-        try:
-            actual = _actual_channel_names(raw, channels)
-            sfreq = float(raw.info["sfreq"])
+    return np.arange(0, n_times - window + 1, stride, dtype=np.int64)
 
-            X, y, counts, issues = es.collect_labeled_windows(
-                raw,
-                common_channels=actual,
-                sfreq=sfreq,
-                window_size=WINDOW_SECONDS,
-                overlap=OVERLAP_SECONDS,
-                use_unannotated_as_background=(
-                    USE_UNANNOTATED_AS_BACKGROUND
-                ),
-                recording_path=path,
-            )
 
-            if X is None or y is None:
-                logger.warning(
-                    "No selection windows from %s: %s",
-                    path.name,
-                    issues,
-                )
-                continue
+def label_starts(starts, sfreq: float, intervals) -> np.ndarray:
+    """Label windows: 1 seizure, 0 background, -1 excluded/uncertain."""
+    seizure, background, unknown = intervals[:3]
+    window = int(round(WINDOW_SECONDS * sfreq))
 
-            feature_parts.append(X)
-            label_parts.append(y)
-
-            logger.info(
-                "Selection %s: seizure=%d background=%d",
-                path.name,
-                counts.get("seizure", 0),
-                counts.get("background", 0),
-            )
-
-        finally:
-            raw.close()
-
-    if not feature_parts:
-        raise ValueError(
-            "No labeled training windows available for channel selection."
+    labels = [
+        es.label_window(
+            start / sfreq,
+            (start + window) / sfreq,
+            seizure,
+            background,
+            unknown,
+            USE_UNANNOTATED_AS_BACKGROUND,
         )
+        for start in starts
+    ]
 
-    X = np.concatenate(feature_parts, axis=0)
-    y = np.concatenate(label_parts, axis=0)
-
-    if len(np.unique(y)) != 2:
-        raise ValueError(
-            "Training recordings must contain both seizure and "
-            "background windows for channel selection."
-        )
-
-    importance, score_info = es.compute_channel_importance(
-        X,
-        y,
-        channels,
+    return np.array(
+        [-1 if label is None else label for label in labels],
+        dtype=np.int64,
     )
 
-    ranked = es.rank_channels(importance)
 
-    if len(ranked) < 5:
-        raise ValueError("At least five channels are required.")
+class RecordingReader:
+    """Filtered, ordered and normalized windows of one open recording.
 
-    top5 = es.select_top_channels(ranked, 5)
-    top4 = top5[:4]
+    The same chunk grid is used whichever windows are requested, so a window
+    has identical samples in training, evaluation and the backend.
+    """
 
-    extra = {
-        "random_seed": RANDOM_SEED,
-        "selection_scope": "training recordings only",
-        "training_recordings": len(training_files),
-        "training_segments": int(len(y)),
-        "seizure_windows": int((y == 1).sum()),
-        "background_windows": int((y == 0).sum()),
-        "training_recording_names": [
-            Path(f).name for f in training_files
-        ],
-        "candidate_channels": list(channels),
-        "split": "recording-level or subject-level; see experiment config",
-        **score_info,
-    }
+    def __init__(self, raw, channels, mean, std):
+        self.raw = raw
+        self.actual = _actual_channel_names(raw, channels)
+        self.sfreq = float(raw.info["sfreq"])
+        self.window = int(round(WINDOW_SECONDS * self.sfreq))
+        self._chunk_size = int(round(CHUNK_SECONDS * self.sfreq))
+        self._chunk_start = None
+        self._chunk = None
 
-    es.save_selection_results(
-        ranked,
-        top5,
-        top4,
-        es.METHOD_DESCRIPTION,
-        extra=extra,
-    )
+        mean = np.asarray(mean, dtype=np.float64)
+        std = np.asarray(std, dtype=np.float64)
 
-    es.plot_channel_importance(ranked)
+        if mean.shape != (len(channels),) or std.shape != mean.shape:
+            raise ValueError("Mean/std shape does not match channel count.")
+        if not np.all(np.isfinite(mean)) or not np.all(np.isfinite(std)):
+            raise ValueError("Normalization statistics must be finite.")
+        if np.any(std <= 0):
+            raise ValueError("Standard deviations must be positive.")
 
-    return ranked, top5, top4
+        self._mean = mean[:, np.newaxis]
+        self._std = std[:, np.newaxis]
+
+    def read(self, start: int) -> np.ndarray:
+        """Return one window in model orientation (timesteps, channels)."""
+        start = int(start)
+
+        if start < 0 or start + self.window > self.raw.n_times:
+            raise ValueError("Window lies outside the recording.")
+
+        chunk_start = (start // self._chunk_size) * self._chunk_size
+
+        if chunk_start != self._chunk_start:
+            # One extra window lets windows run past the chunk boundary.
+            stop = min(
+                self.raw.n_times,
+                chunk_start + self._chunk_size + self.window,
+            )
+            self._chunk = _read_filtered_range(
+                self.raw, self.actual, chunk_start, stop, self.sfreq
+            )
+            self._chunk_start = chunk_start
+
+        offset = start - chunk_start
+        data = self._chunk[:, offset:offset + self.window]
+
+        return ((data - self._mean) / self._std).T.astype(DTYPE, copy=False)
+
+    def batches(self, starts, batch_size: int = 64):
+        """Yield (n, timesteps, channels) arrays without loading everything."""
+        for index in range(0, len(starts), batch_size):
+            yield np.stack(
+                [self.read(s) for s in starts[index:index + batch_size]]
+            )
 
 
 # ---------------------------------------------------------------------------
-# Window collection
+# Training windows
 # ---------------------------------------------------------------------------
 
 def _select_window_indices(labels, limit, rng):
-    """Limit windows while preserving seizure windows where possible."""
+    """Keep every seizure window and sample background across the recording."""
     labels = np.asarray(labels, dtype=np.int64)
 
     if limit is None or len(labels) <= limit:
@@ -559,217 +695,162 @@ def _select_window_indices(labels, limit, rng):
     negative = np.flatnonzero(labels == 0)
 
     if len(positive) >= limit:
-        selected = rng.choice(
-            positive,
-            size=limit,
-            replace=False,
-        )
+        selected = rng.choice(positive, size=limit, replace=False)
     else:
-        remaining = limit - len(positive)
-
         chosen_negative = rng.choice(
             negative,
-            size=min(remaining, len(negative)),
+            size=min(limit - len(positive), len(negative)),
             replace=False,
         )
-
         selected = np.concatenate([positive, chosen_negative])
 
     return np.sort(selected)
 
 
-def collect_split(
+def collect_training_windows(
     files,
     channels,
     mean,
     std,
-    max_windows=None,
-    split_name="split",
+    max_windows: int = MAX_WINDOWS_TRAIN,
+    seizure_stride_seconds: float = TRAIN_SEIZURE_STRIDE_SECONDS,
 ):
-    """Build normalized windows in model orientation.
+    """Build normalized training windows, shape (samples, timesteps, channels).
 
-    Returns X with shape (samples, timesteps, channels).
+    Never use this for evaluation: it samples the background and takes seizure
+    windows on a denser grid than the evaluation grid.
     """
-    if max_windows is None:
-        max_windows = MAX_WINDOWS_TRAIN
-
-    mean = np.asarray(mean, dtype=np.float64)
-    std = np.asarray(std, dtype=np.float64)
-
-    if mean.shape != (len(channels),):
-        raise ValueError("Mean shape does not match channel count.")
-
-    if std.shape != (len(channels),):
-        raise ValueError("Standard deviation shape does not match channels.")
-
-    if np.any(std <= 0) or not np.all(np.isfinite(std)):
-        raise ValueError("Invalid normalization standard deviations.")
-
     rng = np.random.default_rng(RANDOM_SEED)
+    per_file = min(MAX_WINDOWS_PER_FILE, max_windows // max(len(files), 1))
 
-    X_parts = []
-    y_parts = []
-
-    counts = {
-        "seizure": 0,
-        "background": 0,
-        "unlabeled": 0,
-        "skipped_files": 0,
-        "too_short": 0,
-        "no_seizure_intervals": 0,
-        "sfreqs": [],
-        "recordings": [],
-    }
-
-    total_selected = 0
+    X_parts, y_parts = [], []
+    counts = {"seizure": 0, "background": 0, "sfreq": None, "recordings": []}
 
     for path in files:
-        if max_windows is not None and total_selected >= max_windows:
-            break
-
+        path = Path(path)
         raw = ep.load_edf(path, preload=False)
 
         try:
-            actual = _actual_channel_names(raw, channels)
-            sfreq = float(raw.info["sfreq"])
+            reader = RecordingReader(raw, channels, mean, std)
 
-            if counts["sfreqs"] and not np.isclose(
-                counts["sfreqs"][0], sfreq
-            ):
-                raise ValueError(
-                    f"Mixed sampling rates in {split_name}: "
-                    f"{counts['sfreqs'][0]} and {sfreq} Hz."
-                )
+            if counts["sfreq"] is None:
+                counts["sfreq"] = reader.sfreq
+            elif not np.isclose(counts["sfreq"], reader.sfreq):
+                raise ValueError("Training recordings mix sampling rates.")
 
-            counts["sfreqs"].append(sfreq)
+            intervals = _get_intervals(raw, path)
 
-            seizure_iv, background_iv, unknown_iv, unmapped = (
-                _get_intervals(raw, path)
+            grid = window_starts(raw.n_times, reader.sfreq)
+            grid = grid[label_starts(grid, reader.sfreq, intervals) == 0]
+
+            dense = window_starts(
+                raw.n_times, reader.sfreq, seizure_stride_seconds
+            )
+            dense = dense[label_starts(dense, reader.sfreq, intervals) == 1]
+
+            starts = np.concatenate([grid, dense])
+            labels = np.concatenate(
+                [np.zeros(len(grid), np.int64), np.ones(len(dense), np.int64)]
             )
 
-            if not seizure_iv and not USE_UNANNOTATED_AS_BACKGROUND:
-                counts["no_seizure_intervals"] += 1
-                continue
+            chosen = _select_window_indices(labels, per_file, rng)
+            chosen = chosen[np.argsort(starts[chosen], kind="stable")]
 
-            window_samples = int(round(WINDOW_SECONDS * sfreq))
-            step_samples = int(
-                round((WINDOW_SECONDS - OVERLAP_SECONDS) * sfreq)
+            X = np.empty(
+                (len(chosen), reader.window, len(channels)), dtype=DTYPE
             )
+            for row, index in enumerate(chosen):
+                X[row] = reader.read(starts[index])
 
-            if raw.n_times < window_samples:
-                counts["too_short"] += 1
-                continue
+            y = labels[chosen]
+            X_parts.append(X)
+            y_parts.append(y)
 
-            n_windows = (
-                (raw.n_times - window_samples) // step_samples
-            ) + 1
-
-            file_X = []
-            file_y = []
-
-            # Read and process one window at a time.
-            for index in range(n_windows):
-                start = index * step_samples
-                stop = start + window_samples
-
-                onset = start / sfreq
-                offset = stop / sfreq
-
-                label = es.label_window(
-                    onset,
-                    offset,
-                    seizure_iv,
-                    background_iv,
-                    unknown_iv,
-                    USE_UNANNOTATED_AS_BACKGROUND,
-                )
-
-                if label is None:
-                    counts["unlabeled"] += 1
-                    continue
-
-                window = _read_filtered_range(
-                    raw,
-                    actual,
-                    start,
-                    stop,
-                    sfreq,
-                )
-
-                normalized = (
-                    window - mean[:, np.newaxis]
-                ) / std[:, np.newaxis]
-
-                file_X.append(
-                    normalized.T.astype(DTYPE, copy=False)
-                )
-                file_y.append(label)
-
-            if not file_X:
-                continue
-
-            file_y_array = np.asarray(file_y, dtype=np.int64)
-
-            remaining = (
-                None if max_windows is None
-                else max_windows - total_selected
-            )
-
-            file_limit = MAX_WINDOWS_PER_FILE
-
-            if remaining is not None:
-                file_limit = min(file_limit, remaining)
-
-            chosen = _select_window_indices(
-                file_y_array,
-                file_limit,
-                rng,
-            )
-
-            if len(chosen) == 0:
-                continue
-
-            selected_X = np.stack(
-                [file_X[i] for i in chosen]
-            ).astype(DTYPE, copy=False)
-
-            selected_y = file_y_array[chosen]
-
-            X_parts.append(selected_X)
-            y_parts.append(selected_y)
-
-            total_selected += len(selected_y)
-
-            counts["seizure"] += int((selected_y == 1).sum())
-            counts["background"] += int((selected_y == 0).sum())
-
+            counts["seizure"] += int((y == 1).sum())
+            counts["background"] += int((y == 0).sum())
             counts["recordings"].append({
                 "file": path.name,
-                "seizure_windows": int((selected_y == 1).sum()),
-                "background_windows": int((selected_y == 0).sum()),
-                "unmapped_annotations": unmapped,
+                "seizure_events": len(intervals[0]),
+                "seizure_windows": int((y == 1).sum()),
+                "background_windows": int((y == 0).sum()),
             })
-
-            del file_X, file_y, selected_X
-
         finally:
             raw.close()
 
     if not X_parts:
-        return None, None, counts
+        raise ValueError("No training recordings were supplied.")
 
-    X = np.concatenate(X_parts, axis=0).astype(DTYPE, copy=False)
-    y = np.concatenate(y_parts, axis=0)
+    X = X_parts[0] if len(X_parts) == 1 else np.concatenate(X_parts)
 
-    return X, y, counts
+    return X, np.concatenate(y_parts), counts
+
+
+# ---------------------------------------------------------------------------
+# Channel selection from training recordings only
+# ---------------------------------------------------------------------------
+
+def calculate_training_channel_ranking(training_files, channels, out_dir):
+    """Rank channels on exactly the windows the model is trained on."""
+    training_files = [Path(f) for f in training_files]
+    mean, std, _ = compute_training_stats(training_files, channels)
+    X, y, counts = collect_training_windows(
+        training_files, channels, mean, std
+    )
+
+    if len(np.unique(y)) != 2:
+        raise ValueError(
+            "Training recordings must contain both seizure and "
+            "background windows for channel selection."
+        )
+
+    features = np.stack([
+        es.calculate_channel_features(window.T, counts["sfreq"])[1]
+        for window in X
+    ])
+    importance, score_info = es.compute_channel_importance(
+        features, y, channels
+    )
+    ranked = es.rank_channels(importance)
+
+    top5 = es.select_top_channels(ranked, 5)
+
+    if len(top5) < 5:
+        raise ValueError("At least five independent channels are required.")
+
+    top4 = top5[:4]
+
+    out_dir = Path(out_dir)
+    es.save_selection_results(
+        ranked,
+        top5,
+        top4,
+        es.METHOD_DESCRIPTION,
+        extra={
+            "random_seed": RANDOM_SEED,
+            "selection_scope": SELECTION_SCOPE,
+            "training_recording_names": [f.name for f in training_files],
+            "training_windows": counts,
+            "unannotated_as_background": USE_UNANNOTATED_AS_BACKGROUND,
+            "polarity_duplicates_skipped": "P7-T7 / T7-P7",
+            **score_info,
+        },
+        out_dir=out_dir,
+    )
+    es.plot_channel_importance(ranked, out_dir / "electrode_importance.png")
+
+    return ranked, top5, top4
 
 
 # ---------------------------------------------------------------------------
 # Selected-channel loading
 # ---------------------------------------------------------------------------
 
-def load_selected_channels(path=None):
-    """Load channel subsets only when their provenance is valid."""
+def load_selected_channels(path=None, training_files=None):
+    """Load channel subsets only when their provenance is valid.
+
+    When training_files is given, the selection must have been computed from
+    exactly those recordings; otherwise it would leak held-out data.
+    """
     if path is None:
         path = METRICS_DIR / "selected_channels.json"
 
@@ -789,12 +870,21 @@ def load_selected_channels(path=None):
     top4 = payload.get("top_4")
     scope = payload.get("selection_scope")
 
-    if scope != "training recordings only":
+    if scope != SELECTION_SCOPE:
         logger.warning(
             "Ignoring old channel selection: training-only provenance "
             "is not established."
         )
         return None
+
+    if training_files is not None:
+        expected = sorted(Path(f).name for f in training_files)
+        if sorted(payload.get("training_recording_names", [])) != expected:
+            logger.warning(
+                "Ignoring channel selection: it was not computed from %s.",
+                expected,
+            )
+            return None
 
     if not isinstance(top5, list) or len(top5) != 5:
         return None
@@ -856,60 +946,26 @@ def validate_model_inputs(
 # Experiment configuration
 # ---------------------------------------------------------------------------
 
-def build_experiment_config(
-    dataset_files,
-    split,
-    montages,
-    preprocessing,
-    training,
-    threshold=0.5,
-    seed=RANDOM_SEED,
-):
-    """Build a reproducible experiment configuration."""
+def preprocessing_config(sfreq: float) -> dict:
+    """The preprocessing that a trained model depends on."""
     return {
-        "dataset": {
-            "edf_files": [str(f) for f in dataset_files],
-            "split_method": split.get("description"),
-            "train_recordings": [
-                str(f) for f in split.get("train", [])
-            ],
-            "val_recordings": [
-                str(f) for f in split.get("val", [])
-            ],
-            "test_recordings": [
-                str(f) for f in split.get("test", [])
-            ],
-        },
-        "montages": montages,
-        "preprocessing": preprocessing,
-        "training": training,
-        "classification_threshold": threshold,
-        "random_seed": seed,
-        "architecture": (
-            "shared CNN-BiLSTM: Conv1D(32,k5)->BN->ReLU->MaxPool->"
-            "Conv1D(64,k3)->BN->ReLU->BiLSTM(32)->Dropout->Dense(1,sigmoid)"
-        ),
-        "labeling": {
-            "source": "CHB-MIT summary seizure intervals and EDF annotations",
-            "unannotated_as_background": (
-                USE_UNANNOTATED_AS_BACKGROUND
-            ),
-            "warning": (
-                "Unannotated intervals used as background are weak labels, "
-                "not independently verified normal EEG."
-            ),
-        },
-        "generalization_limit": (
-            "Recording-level evaluation within one subject; "
-            "subject-independent generalization is not established."
-        ),
+        "sfreq_hz": float(sfreq),
+        "filter": "4th-order Butterworth band-pass, zero-phase (sosfiltfilt)",
+        "low_freq_hz": LOW_FREQ,
+        "high_freq_hz": HIGH_FREQ,
+        "notch_hz": NOTCH_FREQ,
+        "chunk_seconds": CHUNK_SECONDS,
+        "filter_context_seconds": FILTER_CONTEXT_SECONDS,
+        "window_seconds": WINDOW_SECONDS,
+        "overlap_seconds": OVERLAP_SECONDS,
+        "normalization": "per-channel z-score, training statistics only",
     }
 
 
 def save_experiment_config(payload, path=None):
     """Save experiment configuration."""
     if path is None:
-        path = METRICS_DIR / "experiment_config.json"
+        path = EXPERIMENT_RESULTS_DIR / "experiment_config.json"
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

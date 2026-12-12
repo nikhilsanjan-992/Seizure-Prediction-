@@ -49,12 +49,12 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    edf_files = pp.discover_edf_files()
+    edf_files = ep.discover_edf_files()
     if not edf_files:
         print("NO REAL EDF DATASET FOUND")
         print("-" * 30)
         print("Place at least one real EDF/*.edf.gz recording inside:")
-        print(f"  {pp.RAW_DATA_DIR}")
+        print(f"  {ep.RAW_DATA_DIR}")
         print("Then re-run this script to validate preprocessing.")
         return 1
 
@@ -106,7 +106,8 @@ def main() -> int:
                 print(f"  - {p}")
             return 2
 
-        # 3. Band-pass + notch.
+        # 3. Band-pass + notch. MNE filters only data that is in memory.
+        picked.load_data()
         filtered = pp.filter_eeg(picked, copy=True)
 
         # 4. Per-channel z-score normalization.

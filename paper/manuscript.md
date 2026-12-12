@@ -1,5 +1,12 @@
 # EEG-Based Seizure Prediction Using Optimal Electrode Selection and CNN-BiLSTM
 
+> **Outdated draft.** This file was written before any experiment on real EEG and describes an
+> earlier design. Since then, a seizure **detection** experiment has been run on CHB-MIT chb06.
+> The project does not perform early seizure prediction. Where this file disagrees with
+> [README.md](../README.md) or [results/FINAL_STATUS.md](../results/FINAL_STATUS.md), those are
+> correct: in particular on the dataset, the results, the filter (Butterworth, no notch), the
+> evaluation folds and the absence of a validation set.
+
 Draft manuscript for the NeuroSelect research software. This manuscript describes the
 implemented methodology and the experimental design. The Results sections report the true
 state of the experimental record; no experiment has been executed and no results have been

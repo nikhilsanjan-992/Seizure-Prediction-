@@ -4,16 +4,17 @@
 //
 //   GET  /health         -> {"status":"ok","model_ready":bool,
 //                            "channels_ready":bool,"metrics_ready":bool}
-//   GET  /channels       -> {"available":true,"top_5":[...],"top_4":[...]}
-//   GET  /metrics        -> {"available":true,"rows":[{configuration,channels,
-//                            accuracy,precision,recall,specificity,f1,
-//                            roc_auc,test_samples}, ...]}
+//   GET  /channels       -> {"available":bool,"top_5":[...],"top_4":[...],
+//                            "selection_by_fold":{fold:{trained_on,top_5,top_4}}}
+//   GET  /metrics        -> {"available":bool,"rows":[pooled rows],
+//                            "per_recording":[rows]}
 //   POST /predict        -> multipart/form-data: file (EDF), configuration
 //                            ("22" | "5" | "4")
 //                            -> {"prediction":"seizure"|"non_seizure",
-//                                "probability":<0..1>,"segments_analyzed":int,
-//                                "channels_used":[...],"configuration":"5",
-//                                "model":"CNN-BiLSTM"}
+//                                "probability":<highest window score>,
+//                                "detections":[{start,end,windows,
+//                                max_probability}],"window_starts":[...],
+//                                "window_probabilities":[...], ...}
 //
 // Nothing here is ever replaced with fake data. When the backend is
 // unavailable, an ApiError is thrown and callers show that state honestly.
@@ -93,22 +94,24 @@ export async function getChannels() {
   return {
     top5: Array.isArray(data.top_5) ? data.top_5 : null,
     top4: Array.isArray(data.top_4) ? data.top_4 : null,
+    selectionByFold: Object.values(data.selection_by_fold || {}).map((s) => ({
+      trainedOn: s.trained_on, top5: s.top_5, top4: s.top_4,
+    })),
   };
 }
 
 export async function getMetrics() {
   const data = await request('/metrics');
-  if (!data || data.available === false) return { available: false, rows: [] };
-  const rows = Array.isArray(data)
-    ? data
-    : (Array.isArray(data.rows) ? data.rows : []);
-  return { available: true, rows };
+  if (!data || data.available === false) {
+    return { available: false, rows: [], perRecording: [] };
+  }
+  return { available: true, rows: data.rows, perRecording: data.per_recording };
 }
 
 export function predictEEG(file, configuration) {
   const body = new FormData();
   body.append('file', file);
   body.append('configuration', configuration);
-  // Large EDF files + TF inference can take 60-120s — use a 5 min timeout.
-  return request('/predict', { method: 'POST', body }, 5 * 60 * 1000);
+  // A 4 h recording is uploaded and scored window by window on the CPU.
+  return request('/predict', { method: 'POST', body }, 15 * 60 * 1000);
 }

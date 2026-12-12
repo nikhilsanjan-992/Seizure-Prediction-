@@ -1,7 +1,6 @@
 """NeuroSelect Phase 6 evaluation (real test-set metrics + plots).
 
-Every metric is computed on the UNTOUCHED test split of a configuration and
-persisted to results/. The classification threshold is fixed at 0.5 and
+Every metric is computed on held-out recordings and persisted to results/. The classification threshold is fixed at 0.5 and
 never tuned on the test set. Metrics with an undefined denominator are
 reported as ``null`` (JSON) / ``NA`` (CSV) - never a fabricated number.
 
@@ -35,9 +34,10 @@ except ImportError:  # pragma: no cover - fallback when src/ is on sys.path
 DEFAULT_THRESHOLD = 0.5
 
 COMPARISON_COLUMNS = [
-    "configuration", "channels", "accuracy", "precision", "recall",
-    "specificity", "f1", "roc_auc", "test_samples", "positive_samples",
-    "negative_samples",
+    "configuration", "scope", "channels", "accuracy", "precision", "recall",
+    "specificity", "f1", "roc_auc", "average_precision", "test_samples",
+    "positive_samples", "negative_samples", "seizures_detected",
+    "seizures_total", "false_alarms_per_hour", "alarm_time_fraction",
 ]
 
 
@@ -56,7 +56,9 @@ def compute_metrics(
     prediction; ``y_pred_scores`` (real-valued model output) is optional and
     required for ROC-AUC. Undefined metrics are returned as ``None``.
     """
-    from sklearn.metrics import confusion_matrix, roc_auc_score
+    from sklearn.metrics import (
+        average_precision_score, confusion_matrix, roc_auc_score,
+    )
 
     y_true = np.asarray(y_true)
     y_pred = np.asarray(y_pred)
@@ -81,13 +83,12 @@ def compute_metrics(
     specificity = float(tn / (tn + fp)) if (tn + fp) > 0 else None
     f1 = float(2 * tp / (2 * tp + fp + fn)) if (2 * tp + fp + fn) > 0 else None
 
-    roc_auc = None
+    roc_auc = average_precision = None
     if y_pred_scores is not None and len(classes) == 2:
         scores = np.asarray(y_pred_scores).reshape(-1)
         if len(scores) == len(y_true) and np.isfinite(scores).all():
             roc_auc = float(roc_auc_score(y_true, scores))
-        else:
-            roc_auc = None
+            average_precision = float(average_precision_score(y_true, scores))
 
     return {
         "accuracy": accuracy,
@@ -96,6 +97,7 @@ def compute_metrics(
         "specificity": specificity,
         "f1": f1,
         "roc_auc": roc_auc,
+        "average_precision": average_precision,
         "test_samples": int(len(y_true)),
         "positive_samples": int((y_true == 1).sum()),
         "negative_samples": int((y_true == 0).sum()),
@@ -105,17 +107,46 @@ def compute_metrics(
     }
 
 
-def evaluate_model(model, X_test: np.ndarray, y_test: np.ndarray,
-                   threshold: float = DEFAULT_THRESHOLD) -> dict:
-    """Predict on the untouched test split and compute the metric dict."""
-    probs = np.asarray(model.predict(X_test, verbose=0))
-    if probs.ndim == 2 and probs.shape[1] == 1:
-        probs = probs[:, 0]
-    y_pred = (probs >= threshold).astype(int)
-    metrics = compute_metrics(y_test, y_pred, y_pred_scores=probs,
-                              threshold=threshold)
-    metrics["score_threshold"] = threshold
-    return metrics
+def compute_event_metrics(
+    events: list[dict], seizures, recording_seconds: float
+) -> dict:
+    """Seizure-level sensitivity and false alarms for one recording.
+
+    A seizure is detected when any detection overlaps it. A false alarm is a
+    detection that overlaps no seizure.
+
+    alarm_time_fraction is the share of the recording covered by detections.
+    Read seizures_detected against it: a detector that alarms half of the
+    time overlaps most seizures by chance.
+    """
+    def overlaps(event, seizure):
+        return event["start"] < seizure[1] and event["end"] > seizure[0]
+
+    details = []
+    for seizure in seizures:
+        hits = [e for e in events if overlaps(e, seizure)]
+        details.append({
+            "start": float(seizure[0]), "end": float(seizure[1]),
+            "detected": bool(hits),
+        })
+
+    false_alarms = sum(
+        not any(overlaps(e, s) for s in seizures) for e in events
+    )
+    hours = recording_seconds / 3600.0
+    return {
+        "seizures_total": len(details),
+        "seizures_detected": sum(d["detected"] for d in details),
+        "false_alarms": int(false_alarms),
+        "hours": hours,
+        "false_alarms_per_hour": false_alarms / hours if hours > 0 else None,
+        "alarm_seconds": float(sum(e["end"] - e["start"] for e in events)),
+        "alarm_time_fraction": (
+            sum(e["end"] - e["start"] for e in events) / recording_seconds
+            if recording_seconds > 0 else None
+        ),
+        "seizures": details,
+    }
 
 
 def _fmt(value, na="NA"):
@@ -138,8 +169,9 @@ def save_comparison_csv(rows: list[dict], path=None) -> Path:
         writer.writeheader()
         for row in rows:
             flat = {k: row.get(k, None) for k in COMPARISON_COLUMNS}
-            for key in ("accuracy", "precision", "recall",
-                        "specificity", "f1", "roc_auc"):
+            for key in ("accuracy", "precision", "recall", "specificity",
+                        "f1", "roc_auc", "average_precision",
+                        "false_alarms_per_hour", "alarm_time_fraction"):
                 flat[key] = _fmt(flat.get(key))
             writer.writerow(flat)
     return path
@@ -232,7 +264,7 @@ def plot_channel_comparison(rows: list[dict], save_path) -> Path:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    labels = [str(r["configuration"]) for r in rows]
+    labels = [f"{r['configuration']} channels" for r in rows]
     metrics_keys = ["accuracy", "precision", "recall", "f1"]
     metric_names = ["Accuracy", "Precision", "Recall/Sens", "F1"]
     x = np.arange(len(metrics_keys))
@@ -241,20 +273,21 @@ def plot_channel_comparison(rows: list[dict], save_path) -> Path:
     fig, ax = plt.subplots(figsize=(9, 5.5))
     for i, row in enumerate(rows):
         values = [row.get(k) for k in metrics_keys]
+        names = ["n/a" if v is None else f"{v:.3f}" for v in values]
         values = [v if v is not None else 0.0 for v in values]
         offset = (i - (len(rows) - 1) / 2) * width
         bars = ax.bar(x + offset, values, width, label=labels[i])
-        for bar, v in zip(bars, values):
+        for bar, name in zip(bars, names):
             ax.text(bar.get_x() + bar.get_width() / 2,
-                    bar.get_height() + 0.01, f"{v:.3f}",
+                    bar.get_height() + 0.01, name,
                     ha="center", va="bottom", fontsize=7)
 
     ax.set_xticks(x)
     ax.set_xticklabels(metric_names)
-    ax.set_ylim(0, 1.02)
+    ax.set_ylim(0, 1.12)
     ax.set_ylabel("Score")
-    ax.set_title("22 vs 5 vs 4 channels - CNN-BiLSTM test-set comparison")
-    ax.legend(loc="lower right")
+    ax.set_title("22 vs 5 vs 4 channels - CNN-BiLSTM, held-out recordings")
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.08), ncol=3)
     ax.grid(axis="y", alpha=0.3)
 
     save_path = Path(save_path)

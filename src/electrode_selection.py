@@ -5,9 +5,8 @@ Ranks channels using real, labeled training windows only.
 
 Important:
 - CHB-MIT seizure times are read from the recording's summary text file.
-- EEG samples are read one window at a time.
-- Unannotated data is not automatically background unless explicitly enabled.
-- A recording-level split is used when only one subject is available.
+- Windows come from dataset.collect_training_windows, so selection sees the
+  same filtered, normalized training windows as the model.
 - This performs seizure/background discrimination, not preictal forecasting.
 """
 
@@ -24,9 +23,8 @@ from scipy.signal import welch
 from sklearn.feature_selection import f_classif
 
 from preprocessing import (
-    DEFAULT_OVERLAP_SECONDS,
-    DEFAULT_WINDOW_SECONDS,
     get_eeg_channel_names,
+    label_event_regions,
 )
 
 from config import METRICS_DIR, PLOTS_DIR
@@ -37,26 +35,12 @@ logger = logging.getLogger(__name__)
 # Experiment configuration
 # ---------------------------------------------------------------------------
 
-MAX_TRAIN_WINDOWS_PER_FILE = 500
-MIN_SEIZURE_WINDOWS = 10
-MIN_BACKGROUND_WINDOWS = 10
-
 SEIZURE_OVERLAP_FRACTION = 0.5
 
-DEFAULT_USE_UNANNOTATED_AS_BACKGROUND = False
-
-SEIZURE_LABEL_PATTERNS: tuple[str, ...] = (
-    r"\bsz\d*\b",
-    r"seiz",
-    r"ictal",
-)
-
-BACKGROUND_LABEL_PATTERNS: tuple[str, ...] = (
-    r"background",
-    r"non.?seizure",
-    r"interictal",
-    r"normal",
-)
+# P7-T7 is T7-P7 with reversed polarity (correlation -1.0 in CHB06), so the
+# 22-derivation montage holds only 21 independent signals. A reduced montage
+# must not spend two of its slots on the same signal.
+POLARITY_DUPLICATES: dict[str, str] = {"P7-T7": "T7-P7", "T7-P7": "P7-T7"}
 
 EPS = 1e-12
 
@@ -269,17 +253,29 @@ def parse_chbmit_summary(
             continue
 
         starts = re.findall(
-            r"(?im)^\s*Seizure\s+\d+\s+Start\s+Time:\s*(\d+)\s*seconds",
+            r"(?im)^\s*Seizure(?:\s+\d+)?\s+Start\s+Time:\s*(\d+)\s*seconds",
             block,
         )
         ends = re.findall(
-            r"(?im)^\s*Seizure\s+\d+\s+End\s+Time:\s*(\d+)\s*seconds",
+            r"(?im)^\s*Seizure(?:\s+\d+)?\s+End\s+Time:\s*(\d+)\s*seconds",
             block,
         )
 
         if len(starts) != len(ends):
             raise ValueError(
                 f"Unmatched seizure start/end entries for {target}."
+            )
+
+        # A seizure that fails to parse would silently become background.
+        declared = re.search(
+            r"(?im)^\s*Number\s+of\s+Seizures\s+in\s+File:\s*(\d+)",
+            block,
+        )
+
+        if declared and int(declared.group(1)) != len(starts):
+            raise ValueError(
+                f"{target} declares {declared.group(1)} seizure(s) but "
+                f"{len(starts)} could be parsed."
             )
 
         intervals = []
@@ -439,44 +435,8 @@ def label_window(
 
 
 def _label_regions(raw):
-    """Read EDF annotations using explicit conservative label patterns."""
-    regions: list[dict] = []
-    unmapped: set[str] = set()
-
-    annotations = raw.annotations
-
-    for index in range(len(annotations)):
-        description = str(annotations.description[index])
-        text = description.lower()
-
-        is_seizure = any(
-            re.search(pattern, text)
-            for pattern in SEIZURE_LABEL_PATTERNS
-        )
-
-        is_background = any(
-            re.search(pattern, text)
-            for pattern in BACKGROUND_LABEL_PATTERNS
-        )
-
-        if is_seizure:
-            label = "seizure"
-        elif is_background:
-            label = "background"
-        else:
-            label = "unknown"
-            unmapped.add(description)
-
-        regions.append(
-            {
-                "onset": float(annotations.onset[index]),
-                "duration": float(annotations.duration[index]),
-                "description": description,
-                "label": label,
-            }
-        )
-
-    return regions, sorted(unmapped)
+    """Classify EDF annotations with the shared preprocessing rules."""
+    return label_event_regions(raw)
 
 
 def _get_recording_intervals(
@@ -505,176 +465,6 @@ def _get_recording_intervals(
             seizure.extend(sidecar_intervals)
 
     return seizure, background, unknown, unmapped
-
-
-# ---------------------------------------------------------------------------
-# Window collection
-# ---------------------------------------------------------------------------
-
-def collect_labeled_windows(
-    raw,
-    common_channels: list[str],
-    sfreq: float,
-    window_size: float = DEFAULT_WINDOW_SECONDS,
-    overlap: float = DEFAULT_OVERLAP_SECONDS,
-    use_unannotated_as_background: bool = (
-        DEFAULT_USE_UNANNOTATED_AS_BACKGROUND
-    ),
-    recording_path: str | Path | None = None,
-    summary_path: str | Path | None = None,
-):
-    """Extract labeled window features from one recording.
-
-    Reads EEG one window at a time.
-
-    A recording with no seizure intervals is allowed when
-    use_unannotated_as_background=True. This supports CHB-MIT recordings
-    such as chb06_02, which contain no seizure events.
-
-    Returns:
-        X: (windows, channels, features), or None
-        y: (windows,), or None
-        counts: class and exclusion counts
-        issues: annotation and processing issues
-    """
-    if not common_channels:
-        raise ValueError("common_channels cannot be empty.")
-
-    if not np.isfinite(sfreq) or sfreq <= 0:
-        raise ValueError("sfreq must be positive and finite.")
-
-    if not np.isfinite(window_size) or window_size <= 0:
-        raise ValueError("window_size must be positive and finite.")
-
-    if not np.isfinite(overlap) or overlap < 0 or overlap >= window_size:
-        raise ValueError("overlap must be >= 0 and < window_size.")
-
-    missing = [
-        name for name in common_channels
-        if name not in raw.ch_names
-    ]
-
-    if missing:
-        raise ValueError(
-            f"Recording is missing requested channels: {missing}"
-        )
-
-    raw_sfreq = float(raw.info["sfreq"])
-
-    if not np.isclose(raw_sfreq, sfreq):
-        raise ValueError(
-            f"Provided sfreq ({sfreq}) does not match recording "
-            f"sampling frequency ({raw_sfreq})."
-        )
-
-    window_samples = int(round(window_size * sfreq))
-    step_samples = int(round((window_size - overlap) * sfreq))
-
-    if window_samples < 1 or step_samples < 1:
-        raise ValueError("Window or step resolves to fewer than one sample.")
-
-    total_samples = int(raw.n_times)
-
-    if total_samples < window_samples:
-        return None, None, {}, {"too_short": 1}
-
-    seizure_iv, background_iv, unknown_iv, unmapped = (
-        _get_recording_intervals(
-            raw,
-            recording_path=recording_path,
-            summary_path=summary_path,
-        )
-    )
-
-    # Reject recordings without seizure intervals only when unannotated
-    # background is disabled.
-    if not seizure_iv and not use_unannotated_as_background:
-        return None, None, {}, {
-            "no_seizure_intervals": 1,
-            "unmapped_annotations": unmapped,
-            "note": "Unannotated background is disabled.",
-        }
-
-    if not background_iv and not use_unannotated_as_background:
-        return None, None, {}, {
-            "no_explicit_background_intervals": 1,
-            "unmapped_annotations": unmapped,
-            "note": "No explicit background annotations.",
-        }
-
-    n_windows = (
-        (total_samples - window_samples) // step_samples
-    ) + 1
-
-    X_rows: list[np.ndarray] = []
-    y_rows: list[int] = []
-
-    counts = {
-        "seizure": 0,
-        "background": 0,
-        "unlabeled": 0,
-        "excluded_by_class_cap": 0,
-    }
-
-    for index in range(n_windows):
-        start = index * step_samples
-        stop = start + window_samples
-
-        onset = start / sfreq
-        offset = stop / sfreq
-
-        label = label_window(
-            onset,
-            offset,
-            seizure_iv,
-            background_iv,
-            unknown_iv,
-            use_unannotated_as_background,
-        )
-
-        if label is None:
-            counts["unlabeled"] += 1
-            continue
-
-        class_name = "seizure" if label == 1 else "background"
-
-        if counts[class_name] >= MAX_TRAIN_WINDOWS_PER_FILE:
-            counts["excluded_by_class_cap"] += 1
-            continue
-
-        # Read only the requested EEG channels and time window.
-        window = raw.get_data(
-            picks=common_channels,
-            start=start,
-            stop=stop,
-        )
-
-        if window.shape[1] != window_samples:
-            counts["unlabeled"] += 1
-            continue
-
-        _, features = calculate_channel_features(window, sfreq)
-
-        X_rows.append(features)
-        y_rows.append(label)
-        counts[class_name] += 1
-
-    if not X_rows:
-        return None, None, counts, {
-            "unmapped_annotations": unmapped,
-            "seizure_intervals": seizure_iv,
-            "background_intervals": background_iv,
-        }
-
-    X = np.stack(X_rows).astype(np.float64, copy=False)
-    y = np.asarray(y_rows, dtype=np.int64)
-
-    return X, y, counts, {
-        "unmapped_annotations": unmapped,
-        "seizure_intervals": seizure_iv,
-        "background_intervals": background_iv,
-        "unannotated_as_background": use_unannotated_as_background,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -772,15 +562,23 @@ def select_top_channels(
     ranked: list[tuple[str, float]],
     k: int,
 ) -> list[str]:
-    """Return the first k ranked channel names."""
+    """Return the k best channels, skipping polarity-inverted duplicates."""
     if isinstance(k, bool) or not isinstance(k, int) or k < 1:
         raise ValueError("k must be a positive integer.")
 
-    return [name for name, _ in ranked[:k]]
+    selected: list[str] = []
+
+    for name, _ in ranked:
+        if len(selected) == k:
+            break
+        if POLARITY_DUPLICATES.get(name) not in selected:
+            selected.append(name)
+
+    return selected
 
 
 # ---------------------------------------------------------------------------
-# Subject / recording split
+# Subject identifiers
 # ---------------------------------------------------------------------------
 
 def infer_subject_id(path: str | Path) -> str | None:
@@ -800,72 +598,6 @@ def infer_subject_id(path: str | Path) -> str | None:
             return match.group(1).lstrip("0") or "0"
 
     return None
-
-
-def subject_aware_train_split(
-    edf_files,
-    train_fraction: float = 0.8,
-):
-    """Return training files, holdout files and split description.
-
-    Multiple subjects: split by subject.
-
-    One subject only: split by recording, with an explicit warning that
-    subject-independent generalization cannot be evaluated.
-    """
-    files = list(edf_files)
-
-    if not 0 < train_fraction < 1:
-        raise ValueError("train_fraction must be between 0 and 1.")
-
-    if len(files) < 2:
-        raise ValueError(
-            "At least two recordings are required for a holdout split."
-        )
-
-    subject_ids = [infer_subject_id(path) for path in files]
-
-    if all(subject_id is not None for subject_id in subject_ids):
-        unique_subjects = sorted(set(subject_ids))
-
-        if len(unique_subjects) >= 2:
-            n_train = int(round(len(unique_subjects) * train_fraction))
-            n_train = min(max(n_train, 1), len(unique_subjects) - 1)
-
-            train_subjects = set(unique_subjects[:n_train])
-
-            train_files = [
-                path for path, subject_id in zip(files, subject_ids)
-                if subject_id in train_subjects
-            ]
-
-            holdout_files = [
-                path for path, subject_id in zip(files, subject_ids)
-                if subject_id not in train_subjects
-            ]
-
-            return (
-                train_files,
-                holdout_files,
-                "subject-level split",
-            )
-
-    n_train = int(round(len(files) * train_fraction))
-    n_train = min(max(n_train, 1), len(files) - 1)
-
-    logger.warning(
-        "Using recording-level split. Subject-independent "
-        "generalization cannot be established."
-    )
-
-    return (
-        files[:n_train],
-        files[n_train:],
-        (
-            "recording-level split; subject-independent generalization "
-            "cannot be established"
-        ),
-    )
 
 
 # ---------------------------------------------------------------------------
