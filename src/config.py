@@ -16,6 +16,17 @@ RESULTS_DIR = PROJECT_ROOT / "results"
 PLOTS_DIR = RESULTS_DIR / "plots"
 METRICS_DIR = RESULTS_DIR / "metrics"
 
+# Outputs of the CHB06 seizure-DETECTION experiment. They are kept apart from
+# results/metrics, results/plots and models/*.keras, whose provenance is
+# synthetic (see results/LEGACY_ARTIFACTS.md).
+EXPERIMENT_NAME = "chb06_detection"
+EXPERIMENT_MODEL_DIR = MODEL_DIR / EXPERIMENT_NAME
+EXPERIMENT_RESULTS_DIR = RESULTS_DIR / EXPERIMENT_NAME
+
+# Outputs of the follow-up experiment on more chb06 recordings.
+IMPROVED_MODEL_DIR = MODEL_DIR / "chb06_improved"
+IMPROVED_RESULTS_DIR = RESULTS_DIR / "chb06_improved"
+
 BACKEND_DIR = PROJECT_ROOT / "backend"
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"

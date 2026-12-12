@@ -58,3 +58,19 @@ data/processed/
 *.pth
 *.ckpt
 *.bin
+
+# Added chb06 recordings (1.9 GB): download them from PhysioNet instead of
+# committing them. Checksums are in src/dataset.py.
+Data/Raw/chb06/chb06_03.edf
+Data/Raw/chb06/chb06_05.edf
+Data/Raw/chb06/chb06_06.edf
+Data/Raw/chb06/chb06_07.edf
+Data/Raw/chb06/chb06_09.edf
+Data/Raw/chb06/chb06_10.edf
+Data/Raw/chb06/chb06_13.edf
+Data/Raw/chb06/chb06_14.edf
+Data/Raw/chb06/chb06_15.edf
+Data/Raw/chb06/chb06_16.edf
+Data/Raw/chb06/chb06_17.edf
+Data/Raw/chb06/chb06_18.edf
+Data/Raw/chb06/chb06_24.edf

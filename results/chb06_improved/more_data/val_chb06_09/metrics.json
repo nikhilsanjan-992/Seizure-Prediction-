@@ -1,0 +1,242 @@
+{
+  "random_forest": {
+    "chb06_09.edf": {
+      "accuracy": 0.9989576094510076,
+      "precision": 1.0,
+      "recall": 0.25,
+      "specificity": 1.0,
+      "f1": 0.4,
+      "roc_auc": 0.9607254697286012,
+      "average_precision": 0.30868066290061175,
+      "test_samples": 2878,
+      "positive_samples": 4,
+      "negative_samples": 2874,
+      "confusion_matrix": {
+        "tn": 2874,
+        "fp": 0,
+        "fn": 3,
+        "tp": 1
+      },
+      "seizures_total": 1,
+      "seizures_detected": 1,
+      "false_alarms": 0,
+      "hours": 4.0,
+      "false_alarms_per_hour": 0.0,
+      "alarm_seconds": 10.0,
+      "alarm_time_fraction": 0.0006944444444444445,
+      "seizures": [
+        {
+          "start": 12500.0,
+          "end": 12516.0,
+          "detected": true
+        }
+      ]
+    },
+    "chb06_05.edf": {
+      "accuracy": 0.9996526571726294,
+      "precision": 0.0,
+      "recall": null,
+      "specificity": 0.9996526571726294,
+      "f1": 0.0,
+      "roc_auc": null,
+      "average_precision": null,
+      "test_samples": 2879,
+      "positive_samples": 0,
+      "negative_samples": 2879,
+      "confusion_matrix": {
+        "tn": 2878,
+        "fp": 1,
+        "fn": 0,
+        "tp": 0
+      },
+      "seizures_total": 0,
+      "seizures_detected": 0,
+      "false_alarms": 1,
+      "hours": 4.0,
+      "false_alarms_per_hour": 0.25,
+      "alarm_seconds": 10.0,
+      "alarm_time_fraction": 0.0006944444444444445,
+      "seizures": []
+    }
+  },
+  "cnn_more_data": {
+    "chb06_09.edf": {
+      "accuracy": 0.967685892981237,
+      "precision": 0.041237113402061855,
+      "recall": 1.0,
+      "specificity": 0.9676409185803758,
+      "f1": 0.07920792079207921,
+      "roc_auc": 0.9961725817675713,
+      "average_precision": 0.4014423076923077,
+      "test_samples": 2878,
+      "positive_samples": 4,
+      "negative_samples": 2874,
+      "confusion_matrix": {
+        "tn": 2781,
+        "fp": 93,
+        "fn": 0,
+        "tp": 4
+      },
+      "seizures_total": 1,
+      "seizures_detected": 1,
+      "false_alarms": 70,
+      "hours": 4.0,
+      "false_alarms_per_hour": 17.5,
+      "alarm_seconds": 860.0,
+      "alarm_time_fraction": 0.059722222222222225,
+      "seizures": [
+        {
+          "start": 12500.0,
+          "end": 12516.0,
+          "detected": true
+        }
+      ]
+    },
+    "chb06_05.edf": {
+      "accuracy": 0.9913164293157346,
+      "precision": 0.0,
+      "recall": null,
+      "specificity": 0.9913164293157346,
+      "f1": 0.0,
+      "roc_auc": null,
+      "average_precision": null,
+      "test_samples": 2879,
+      "positive_samples": 0,
+      "negative_samples": 2879,
+      "confusion_matrix": {
+        "tn": 2854,
+        "fp": 25,
+        "fn": 0,
+        "tp": 0
+      },
+      "seizures_total": 0,
+      "seizures_detected": 0,
+      "false_alarms": 23,
+      "hours": 4.0,
+      "false_alarms_per_hour": 5.75,
+      "alarm_seconds": 240.0,
+      "alarm_time_fraction": 0.016666666666666666,
+      "seizures": []
+    }
+  },
+  "cnn_original_chb06_04": {
+    "chb06_09.edf": {
+      "accuracy": 0.7717164697706741,
+      "precision": 0.004552352048558422,
+      "recall": 0.75,
+      "specificity": 0.7717466945024356,
+      "f1": 0.00904977375565611,
+      "roc_auc": 0.822981906750174,
+      "average_precision": 0.0168713671756207,
+      "test_samples": 2878,
+      "positive_samples": 4,
+      "negative_samples": 2874,
+      "confusion_matrix": {
+        "tn": 2218,
+        "fp": 656,
+        "fn": 1,
+        "tp": 3
+      },
+      "seizures_total": 1,
+      "seizures_detected": 1,
+      "false_alarms": 355,
+      "hours": 4.0,
+      "false_alarms_per_hour": 88.75,
+      "alarm_seconds": 5760.0,
+      "alarm_time_fraction": 0.4,
+      "seizures": [
+        {
+          "start": 12500.0,
+          "end": 12516.0,
+          "detected": true
+        }
+      ]
+    },
+    "chb06_05.edf": {
+      "accuracy": 0.8805140673845085,
+      "precision": 0.0,
+      "recall": null,
+      "specificity": 0.8805140673845085,
+      "f1": 0.0,
+      "roc_auc": null,
+      "average_precision": null,
+      "test_samples": 2879,
+      "positive_samples": 0,
+      "negative_samples": 2879,
+      "confusion_matrix": {
+        "tn": 2535,
+        "fp": 344,
+        "fn": 0,
+        "tp": 0
+      },
+      "seizures_total": 0,
+      "seizures_detected": 0,
+      "false_alarms": 221,
+      "hours": 4.0,
+      "false_alarms_per_hour": 55.25,
+      "alarm_seconds": 3085.0,
+      "alarm_time_fraction": 0.2142361111111111,
+      "seizures": []
+    }
+  },
+  "cnn_original_chb06_01": {
+    "chb06_09.edf": {
+      "accuracy": 0.9378040305767894,
+      "precision": 0.0111731843575419,
+      "recall": 0.5,
+      "specificity": 0.9384133611691023,
+      "f1": 0.02185792349726776,
+      "roc_auc": 0.9366736256089074,
+      "average_precision": 0.01460888162499405,
+      "test_samples": 2878,
+      "positive_samples": 4,
+      "negative_samples": 2874,
+      "confusion_matrix": {
+        "tn": 2697,
+        "fp": 177,
+        "fn": 2,
+        "tp": 2
+      },
+      "seizures_total": 1,
+      "seizures_detected": 1,
+      "false_alarms": 145,
+      "hours": 4.0,
+      "false_alarms_per_hour": 36.25,
+      "alarm_seconds": 1730.0,
+      "alarm_time_fraction": 0.12013888888888889,
+      "seizures": [
+        {
+          "start": 12500.0,
+          "end": 12516.0,
+          "detected": true
+        }
+      ]
+    },
+    "chb06_05.edf": {
+      "accuracy": 0.6658562000694686,
+      "precision": 0.0,
+      "recall": null,
+      "specificity": 0.6658562000694686,
+      "f1": 0.0,
+      "roc_auc": null,
+      "average_precision": null,
+      "test_samples": 2879,
+      "positive_samples": 0,
+      "negative_samples": 2879,
+      "confusion_matrix": {
+        "tn": 1917,
+        "fp": 962,
+        "fn": 0,
+        "tp": 0
+      },
+      "seizures_total": 0,
+      "seizures_detected": 0,
+      "false_alarms": 108,
+      "hours": 4.0,
+      "false_alarms_per_hour": 27.0,
+      "alarm_seconds": 5935.0,
+      "alarm_time_fraction": 0.41215277777777776,
+      "seizures": []
+    }
+  }
+}

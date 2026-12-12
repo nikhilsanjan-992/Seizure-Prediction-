@@ -33,7 +33,6 @@ DEMO_MODE = False                # switch to True for a tiny smoke run
 EPOCHS = 20
 BATCH_SIZE = 8
 LEARNING_RATE = 1e-3
-VALIDATION_SPLIT = 0.2
 EARLY_STOP_PATIENCE = 5
 
 # DEMO_MODE bounds: small real-data subset, tiny budget, clearly labeled.
@@ -86,17 +85,59 @@ def make_callbacks(
     ]
 
 
-def build_dataset(X: np.ndarray, y: np.ndarray, batch_size: int = BATCH_SIZE):
-    """Lazy tf.data.Dataset (batch + prefetch) to keep RAM usage low.
+def build_dataset(
+    X: np.ndarray,
+    y: np.ndarray,
+    batch_size: int = BATCH_SIZE,
+    shuffle: bool = False,
+    seed: int = RANDOM_SEED,
+):
+    """Batched tf.data.Dataset.
 
-    Prefetch uses AUTOTUNE; on a ~7.9 GB usable machine batching is modest.
+    With shuffle=True the whole set is reshuffled every epoch. Indices are
+    shuffled instead of windows, so no second copy of the EEG is buffered.
+
+    If X is a numpy memmap, batches are read from disk, so the training set
+    may be larger than the available memory.
     """
     import tensorflow as tf
 
-    ds = tf.data.Dataset.from_tensor_slices((X, y))
+    if isinstance(X, np.memmap):
+        return _build_disk_dataset(X, y, batch_size, shuffle, seed)
+
+    if not shuffle:
+        ds = tf.data.Dataset.from_tensor_slices((X, y)).batch(batch_size)
+        return ds.prefetch(tf.data.AUTOTUNE)
+
+    with tf.device("/CPU:0"):
+        X_all, y_all = tf.constant(X), tf.constant(y)
+
+    ds = tf.data.Dataset.range(len(y))
+    ds = ds.shuffle(len(y), seed=seed, reshuffle_each_iteration=True)
     ds = ds.batch(batch_size)
-    ds = ds.prefetch(tf.data.AUTOTUNE)
-    return ds
+    ds = ds.map(lambda i: (tf.gather(X_all, i), tf.gather(y_all, i)))
+    return ds.prefetch(2)
+
+
+def _build_disk_dataset(X, y, batch_size, shuffle, seed):
+    """Same batches as the in-memory version, read from a memmap."""
+    import tensorflow as tf
+
+    def read(indices):
+        return np.asarray(X[indices], dtype=np.float32), y[indices]
+
+    def load(indices):
+        windows, labels = tf.numpy_function(
+            read, [indices], [tf.float32, tf.as_dtype(y.dtype)]
+        )
+        windows.set_shape([None, *X.shape[1:]])
+        labels.set_shape([None])
+        return windows, labels
+
+    ds = tf.data.Dataset.range(len(y))
+    if shuffle:
+        ds = ds.shuffle(len(y), seed=seed, reshuffle_each_iteration=True)
+    return ds.batch(batch_size).map(load).prefetch(2)
 
 
 def train_cnn_bilstm(
@@ -110,12 +151,18 @@ def train_cnn_bilstm(
     batch_size: int = BATCH_SIZE,
     patience: int = EARLY_STOP_PATIENCE,
     model_name: str | None = None,
+    out_dir: str | Path = MODEL_DIR,
 ):
     """Create, compile and fit a CNN-BiLSTM model (explicit call required).
 
     ``X_train``/``X_val`` must already be in model orientation
     ``(n, timesteps, num_channels)`` (see model.to_model_orientation) and
     y arrays must be 1-D binary labels. Returns ``(model, history)``.
+
+    Without validation data there is nothing to select a "best" epoch on, so
+    the model trains for exactly ``epochs`` epochs and no checkpoint is written
+    (early stopping on training loss would only reward overfitting). With
+    validation data the best checkpoint is written to ``out_dir``.
     """
     from model import validate_model_arrays
 
@@ -131,28 +178,27 @@ def train_cnn_bilstm(
     )
     class_weight = compute_class_weights(y_train)
 
-    train_ds = build_dataset(X_train, y_train, batch_size=batch_size)
+    train_ds = build_dataset(
+        X_train, y_train, batch_size=batch_size, shuffle=True
+    )
+    fit_options = {}
     if X_val is not None:
-        val_ds = build_dataset(X_val, y_val, batch_size=batch_size)
-    else:
-        val_ds = None
-    callbacks = make_callbacks(name, patience=patience)
+        fit_options = {
+            "validation_data": build_dataset(
+                X_val, y_val, batch_size=batch_size
+            ),
+            "callbacks": make_callbacks(
+                name, patience=patience, out_dir=out_dir
+            ),
+        }
 
-    if val_ds is not None:
-        history = model.fit(
-            train_ds,
-            epochs=epochs,
-            validation_data=val_ds,
-            callbacks=callbacks,
-            verbose=1,
-        )
-    else:
-        history = model.fit(
-            train_ds,
-            epochs=epochs,
-            callbacks=callbacks,
-            verbose=1,
-        )
+    history = model.fit(
+        train_ds,
+        epochs=epochs,
+        class_weight=class_weight,
+        verbose=2,
+        **fit_options,
+    )
     return model, history
 
 

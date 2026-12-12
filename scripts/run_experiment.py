@@ -1,25 +1,33 @@
-"""NeuroSelect Phase 6 experiment runner (REAL EEG only).
-
-Leakage-safe, memory-light workflow:
-    real EDFs -> subject/session-aware split -> TRAIN/VAL/TEST
-    -> training-only normalization stats -> segmentation -> labeling
-    -> 22 / 5 / 4 montages (same CNN-BiLSTM) -> train -> evaluate on the
-       untouched TEST set -> results/metrics + results/plots.
-
-Hard gates (nothing is written until a gate passes):
-    1. REAL EDF files must exist under data/raw/          (else exit 1)
-    2. Phase 4 selection must exist: results/metrics/
-       selected_channels.json with top_5 / top_4          (else exit 3)
-    3. Every split must produce enough labeled windows
-       with both classes (else exit 2, exact stage printed)
+"""NeuroSelect Phase 6 experiment: seizure DETECTION with 22 / 5 / 4 channels.
 
 Usage:
-    python scripts/run_experiment.py [--epochs 10] [--batch-size 8]
+    python scripts/select_electrodes.py          (first)
+    python scripts/run_experiment.py [--epochs 10] [--batch-size 8] [--overwrite]
+    python scripts/run_experiment.py --summarize-only
+
+--summarize-only rebuilds metrics.json, comparison.csv and the comparison plot
+from the saved per-window predictions without training anything.
+
+Protocol (fixed before any result was seen):
+    * Leave-one-seizure-recording-out folds (dataset.build_evaluation_folds).
+    * Channels and normalization are fitted on the fold's training recording.
+    * No validation set, no early stopping, no threshold tuning: the epoch
+      count and the 0.5 threshold are constants.
+    * EVERY window of the held-out recording is scored, at its natural class
+      balance. Seizure-free recordings are scored only for false alarms.
+    * Per-window predictions are saved, so every metric can be recomputed.
+
+Exit codes: 0 done, 1 no data, 2 invalid data, 3 selection missing,
+4 results already exist.
 """
 
 import argparse
+import csv
 import gc
+import platform
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -29,314 +37,340 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 import config  # noqa: E402
 import dataset as ds  # noqa: E402
+import eeg_pipeline as ep  # noqa: E402
 import evaluate as ev  # noqa: E402
-import train as tr  # noqa: E402
+import inference as inf  # noqa: E402
 
-FIRST_RUN_EPOCHS = 10
-FIRST_RUN_BATCH_SIZE = 8
-EARLY_STOP_PATIENCE = 3
+EPOCHS = 10
+BATCH_SIZE = 8
+PREDICTION_COLUMNS = ["recording", "start_seconds", "label", "probability"]
 
 
-def release_memory() -> None:
-    """Free Keras session + Python heap between configurations."""
+def check_provenance(edf_files) -> dict:
+    """Compare recordings with the checksums published by PhysioNet."""
+    report = {}
+    for path in edf_files:
+        digest = inf.sha256_file(path)
+        official = ds.PHYSIONET_SHA256.get(path.name)
+        status = ("NOT_LISTED" if official is None
+                  else "VERIFIED" if digest == official else "MISMATCH")
+        report[path.name] = {"sha256": digest, "physionet": status}
+        print(f"  {path.name}: {status}")
+    return report
+
+
+def score_recording(predict, path, seizures) -> tuple[list[dict], float]:
+    """Predict and label every window of one recording."""
+    raw = ep.load_edf(path)
+    try:
+        starts, probabilities = predict(raw)
+        sfreq = float(raw.info["sfreq"])
+        labels = ds.label_starts(
+            np.round(starts * sfreq).astype(np.int64), sfreq,
+            (seizures, [], []),
+        )
+        duration = raw.n_times / sfreq
+    finally:
+        raw.close()
+    rows = [
+        {"recording": path.name, "start_seconds": float(s), "label": int(y),
+         "probability": float(p)}
+        for s, y, p in zip(starts, labels, probabilities)
+    ]
+    return rows, duration
+
+
+def summarize(rows, seizures, duration, threshold) -> dict:
+    """Window metrics (excluded windows removed) and event metrics."""
+    labels = np.array([r["label"] for r in rows])
+    scores = np.array([r["probability"] for r in rows])
+    starts = np.array([r["start_seconds"] for r in rows])
+    keep = labels >= 0
+    metrics = ev.compute_metrics(
+        labels[keep], (scores[keep] >= threshold).astype(int), scores[keep],
+        threshold,
+    )
+    events = inf.detect_events(starts, scores, threshold)
+    metrics.update(ev.compute_event_metrics(events, seizures, duration))
+    return metrics
+
+
+def read_predictions(path) -> dict[str, list[dict]]:
+    """Saved per-window predictions grouped by recording."""
+    grouped: dict[str, list[dict]] = {}
+    with open(path, newline="", encoding="utf-8") as file:
+        for row in csv.DictReader(file):
+            grouped.setdefault(row["recording"], []).append({
+                "start_seconds": float(row["start_seconds"]),
+                "label": int(row["label"]),
+                "probability": float(row["probability"]),
+            })
+    return grouped
+
+
+def results_from_predictions(folds, prefix="predictions") -> dict:
+    """Compute every metric from the saved predictions."""
+    durations = {}
+    for path in ds.discover_dataset():
+        raw = ep.load_edf(path)
+        durations[path.name] = ep.get_duration(raw)
+        raw.close()
+    return {
+        config_id: {
+            fold["name"]: {
+                name: summarize(rows, fold["seizures"][name], durations[name],
+                                ev.DEFAULT_THRESHOLD)
+                for name, rows in read_predictions(
+                    config.EXPERIMENT_RESULTS_DIR / fold["name"]
+                    / f"{prefix}_{config_id}.csv"
+                ).items()
+            }
+            for fold in folds
+        }
+        for config_id in ("22", "5", "4")
+    }
+
+
+def save_summary(results, folds) -> list[dict]:
+    """Write metrics.json, comparison.csv and the comparison plot."""
+    results_dir = config.EXPERIMENT_RESULTS_DIR
+    rows = build_comparison(results, folds)
+    ev.save_comparison_csv(rows, results_dir / "comparison.csv")
+    ev.save_error_analysis(results, results_dir / "metrics.json")
+    ev.plot_channel_comparison(
+        [r for r in rows if r["scope"] == "pooled"],
+        results_dir / "channel_comparison.png",
+    )
+    for row in rows:
+        if row["scope"] == "pooled":
+            print(f"  {row['configuration']:>2} ch: {row['confusion_matrix']} "
+                  f"seizures {row['seizures_detected']}/{row['seizures_total']} "
+                  f"FA/h {row['false_alarms_per_hour']:.2f} "
+                  f"time in alarm {row['alarm_time_fraction']:.1%}")
+    return rows
+
+
+def evaluate_fold(predict, fold, threshold, out_path) -> dict:
+    """Score all held-out recordings of a fold and persist the predictions."""
+    all_rows, recordings = [], {}
+    for path in [fold["test"], *fold["background_test"]]:
+        seizures = fold["seizures"][path.name]
+        rows, duration = score_recording(predict, path, seizures)
+        all_rows += rows
+        recordings[path.name] = summarize(rows, seizures, duration, threshold)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=PREDICTION_COLUMNS)
+        writer.writeheader()
+        writer.writerows(all_rows)
+    return recordings
+
+
+def build_comparison(results: dict, folds: list[dict]) -> list[dict]:
+    """Per-fold rows plus one row pooling the held-out seizure recordings.
+
+    Pooling adds up counts only. Scores of different models are not on a
+    common scale, so pooled ranking metrics (ROC-AUC, AP) are left undefined.
+    """
+    rows = []
+    for config_id, by_fold in results.items():
+        held_out = []
+        for fold in folds:
+            for name, metrics in by_fold[fold["name"]].items():
+                kind = ("held-out seizure recording"
+                        if name == fold["test"].name else "background only")
+                rows.append({"configuration": config_id,
+                             "channels": int(config_id),
+                             "scope": f"{fold['name']} | {name} | {kind}",
+                             **metrics})
+                if name == fold["test"].name:
+                    held_out.append(metrics)
+
+        total = {k: sum(m["confusion_matrix"][k] for m in held_out)
+                 for k in ("tn", "fp", "fn", "tp")}
+        y_true = np.repeat([0, 0, 1, 1], [total[k] for k in ("tn", "fp", "fn", "tp")])
+        y_pred = np.repeat([0, 1, 0, 1], [total[k] for k in ("tn", "fp", "fn", "tp")])
+        pooled = ev.compute_metrics(y_true, y_pred)
+        hours = sum(m["hours"] for m in held_out)
+        rows.append({
+            "configuration": config_id, "channels": int(config_id),
+            "scope": "pooled", **pooled,
+            "seizures_detected": sum(m["seizures_detected"] for m in held_out),
+            "seizures_total": sum(m["seizures_total"] for m in held_out),
+            "false_alarms_per_hour":
+                sum(m["false_alarms"] for m in held_out) / hours,
+            "alarm_time_fraction":
+                sum(m["alarm_seconds"] for m in held_out) / (hours * 3600),
+        })
+    return rows
+
+
+def train_configuration(fold, channels, args, training_info):
+    """Train one model and return the bundle path."""
     import tensorflow as tf
+    import train as tr
 
-    gc.collect()
+    mean, std, _ = ds.compute_training_stats(fold["train"], channels)
+    X, y, counts = ds.collect_training_windows(
+        fold["train"], channels, mean, std
+    )
+    ds.validate_model_inputs(X, y, len(channels), X.shape[1])
+    print(f"  training windows: {X.shape}, seizure={counts['seizure']}, "
+          f"background={counts['background']}, "
+          f"class weights={tr.compute_class_weights(y)}")
+
+    model, history = tr.train_cnn_bilstm(
+        X, y, None, None, num_channels=len(channels), timesteps=X.shape[1],
+        epochs=args.epochs, batch_size=args.batch_size,
+    )
+    info = {**training_info, "windows": counts,
+            "class_weights": tr.compute_class_weights(y)}
+    path = inf.save_bundle(
+        model, config.EXPERIMENT_MODEL_DIR / fold["name"], channels, mean,
+        std, counts["sfreq"], ev.DEFAULT_THRESHOLD, info,
+    )
+    curve = {k: [float(v) for v in vals] for k, vals in history.history.items()}
+    del X, y, model, history
     tf.keras.backend.clear_session()
     gc.collect()
-
-
-def print_blocker(message: str) -> None:
-    print("BLOCKED")
-    print("-" * 40)
-    print(message)
-
-
-def print_split_sizes(train, val, test, desc: str) -> None:
-    print(f"Split method: {desc}")
-    print(f"Training recordings: {len(train)}")
-    print(f"Validation recordings: {len(val)}")
-    print(f"Test recordings: {len(test)}")
-
-
-def check_split_labels(split: dict) -> None:
-    for name, files in (("train", split["train"]),
-                        ("val", split["val"]),
-                        ("test", split["test"])):
-        if not files:
-            print_blocker(
-                f"Split '{name}' has no recordings after subject-aware "
-                "splitting; the dataset is too small for a 3-way subject split. "
-                "No experiment is run."
-            )
-            sys.exit(2)
-
-
-def build_config_files(split: dict, channels: list[str]):
-    """Per-split arrays for one montage (train-only normalization stats)."""
-    train_files = split["train"]
-    mean, std, files_used = ds.compute_training_stats(train_files, channels)
-    print(f"  Training files used for normalization stats: {files_used}")
-
-    Xtr, ytr, ctr = ds.collect_split(
-        train_files, channels, mean, std,
-        max_windows=ds.MAX_WINDOWS_TRAIN, split_name="train",
-    )
-    Xva, yva, cva = ds.collect_split(
-        split["val"], channels, mean, std,
-        max_windows=ds.MAX_WINDOWS_VAL, split_name="val",
-    )
-    Xte, yte, cte = ds.collect_split(
-        split["test"], channels, mean, std,
-        max_windows=ds.MAX_WINDOWS_TEST, split_name="test",
-    )
-    return (Xtr, ytr, ctr), (Xva, yva, cva), (Xte, yte, cte)
-
-
-def validate_built_split(X, y, counts, name: str, num_channels: int) -> int:
-    if X is None or y is None:
-        print_blocker(
-            f"Split '{name}' produced no labeled windows "
-            f"(counts={counts}). Stopping; inspect annotations and the "
-            "Phase 4 selection before adjusting."
-        )
-        sys.exit(2)
-    timesteps = X.shape[1]
-    ds.validate_model_inputs(X, y, num_channels, timesteps)
-    print(f"    {name}: shape={tuple(X.shape)}  "
-          f"seizure={counts['seizure']}  background={counts['background']}  "
-          f"unlabeled={counts.get('unlabeled', 0)}")
-    return timesteps
-
-
-def run_configuration(
-    config_name: str,
-    num_channels: int,
-    channels: list[str],
-    split: dict,
-    args,
-) -> dict:
-    print()
-    print("=" * 60)
-    print(f"CONFIGURATION {config_name} ({num_channels} channels)")
-    print(f"Channel list: {', '.join(channels)}")
-    print("=" * 60)
-
-    (Xtr, ytr, ctr), (Xva, yva, cva), (Xte, yte, cte) = build_config_files(
-        split, channels
-    )
-    t_tr = validate_built_split(Xtr, ytr, ctr, "train", num_channels)
-    t_va = validate_built_split(Xva, yva, cva, "val", num_channels)
-    t_te = validate_built_split(Xte, yte, cte, "test", num_channels)
-    if not (t_tr == t_va == t_te):
-        print_blocker(
-            f"Mismatched timesteps across splits "
-            f"(train={t_tr}, val={t_va}, test={t_te}). Sampling-rate mismatch "
-            "or inconsistent windowing; stop."
-        )
-        sys.exit(2)
-
-    print(f"  Training class distribution: "
-          f"{int((ytr == 1).sum())} seizure / {int((ytr == 0).sum())} background")
-    print("  Computing class weights from TRAINING labels only ...")
-    weights = tr.compute_class_weights(ytr)
-    print(f"    class weights: {weights}")
-
-    print(f"  Training with epochs={args.epochs}, batch_size={args.batch_size}, "
-          f"patience={EARLY_STOP_PATIENCE} ...")
-    model, history = tr.train_cnn_bilstm(
-        Xtr, ytr, Xva, yva,
-        num_channels=num_channels,
-        timesteps=t_tr,
-        epochs=args.epochs,
-        batch_size=args.batch_size,
-        patience=EARLY_STOP_PATIENCE,
-        model_name=f"cnn_bilstm_{num_channels}",
-    )
-    del Xtr, ytr
-    gc.collect()
-
-    saved_path = config.MODEL_DIR / f"cnn_bilstm_{num_channels}.keras"
-    print(f"  Evaluating UNTOUCHED test set with best saved model "
-          f"({saved_path.name}) ...")
-
-    import tensorflow as tf
-
-    best = tf.keras.models.load_model(saved_path)
-    metrics = ev.evaluate_model(best, Xte, yte)
-    del Xva, yva, Xte, yte, model, best
-    release_memory()
-
-    title = f"CNN-BiLSTM {num_channels} channels - test set"
-    cm_path = ev.plot_confusion_matrix(
-        metrics, title, config.PLOTS_DIR / f"confusion_matrix_{num_channels}.png"
-    )
-    curve_path = ev.plot_training_curve(
-        history, config.PLOTS_DIR / f"training_curve_{num_channels}.png",
-        title=title,
-    )
-    print(f"  Test samples: {metrics['test_samples']}  "
-          f"positive: {metrics['positive_samples']}  "
-          f"negative: {metrics['negative_samples']}")
-    print(f"  Accuracy: {metrics['accuracy']}  Precision: {metrics['precision']}  "
-          f"Recall: {metrics['recall']}  Specificity: {metrics['specificity']}  "
-          f"F1: {metrics['f1']}  ROC-AUC: {metrics['roc_auc']}")
-
-    return {
-        "configuration": config_name,
-        "channels": num_channels,
-        **{k: metrics.get(k) for k in (
-            "accuracy", "precision", "recall", "specificity", "f1", "roc_auc",
-            "test_samples", "positive_samples", "negative_samples",
-        )},
-        "confusion_matrix": metrics["confusion_matrix"],
-        "channel_list": channels,
-        "plots": {"confusion": str(cm_path), "training_curve": str(curve_path)},
-    }
+    return path, curve
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="NeuroSelect Phase 6 experiment")
-    parser.add_argument("--epochs", type=int, default=FIRST_RUN_EPOCHS,
-                        help="max epochs (default 10 per Section 8)")
-    parser.add_argument("--batch-size", type=int, default=FIRST_RUN_BATCH_SIZE,
-                        help="batch size (default 8)")
+    parser = argparse.ArgumentParser(description="NeuroSelect detection experiment")
+    parser.add_argument("--epochs", type=int, default=EPOCHS)
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    parser.add_argument("--overwrite", action="store_true",
+                        help="replace existing results of this experiment")
+    parser.add_argument("--summarize-only", action="store_true",
+                        help="rebuild the summary from saved predictions")
     args = parser.parse_args()
+
+    if args.summarize_only:
+        folds = ds.build_evaluation_folds(ds.discover_dataset())
+        save_summary(results_from_predictions(folds), folds)
+        return 0
+
+    results_dir = config.EXPERIMENT_RESULTS_DIR
+    if (results_dir / "comparison.csv").is_file() and not args.overwrite:
+        print(f"Results already exist in {results_dir}. Use --overwrite.")
+        return 4
 
     edf_files = ds.discover_dataset()
     if not edf_files:
-        print("NO REAL EDF DATASET FOUND")
-        print("-" * 30)
-        print("Phase 6 requires real EEG. Place EDF/EDF+GZ files inside:")
-        print(f"  {config.RAW_DATA_DIR}")
-        print("Then re-run scripts/select_electrodes.py (Phase 4) before this.")
+        print(f"NO REAL EDF DATASET FOUND under {config.RAW_DATA_DIR}")
         return 1
 
-    sel = ds.load_selected_channels()
-    if sel is None:
-        print_blocker(
-            "RELIABLE CHANNEL SELECTION (results/metrics/selected_channels.json) "
-            "NOT FOUND. Top-5/top-4 channels must come from the real Phase 4 run; "
-            "an experiment without them would invent a montage. "
-            "Run scripts/select_electrodes.py after placing real EDF data."
-        )
-        return 3
-
-    print("PHASE 6 EXPERIMENT - 22 vs 5 vs 4 channels (CNN-BiLSTM)")
-    print("-" * 56)
-
-    # Fair comparison: recordings usable by EVERY configuration.
-    compat, dropped = ds.filter_files_with_channels(
-        edf_files, sel["top_5"] + sel["top_4"]
-    )
-    print(f"Compatible recordings (usable by all configs): {len(compat)}")
-    if dropped:
-        print(f"  Recordings dropped (missing reduced-montage electrodes): "
-              f"{[Path(f).name for f in dropped]}")
-
-    train_files, val_files, test_files, split_desc = ds.split_recordings(
-        compat, train_fraction=0.7, val_fraction=0.15
-    )
-    split = {"train": train_files, "val": val_files, "test": test_files,
-             "description": split_desc}
-    print_split_sizes(train_files, val_files, test_files, split_desc)
-    check_split_labels(split)
-
-    common22 = ds.common_channels_across(compat)
-    print(f"22-channel montage (common across compatible recordings): "
-          f"{len(common22)} channels")
-    if len(common22) < 4:
-        print_blocker(f"Only {len(common22)} common channels; experiment "
-                      "cannot run. Inspect the dataset montage.")
+    print("DATA PROVENANCE (SHA-256 vs PhysioNet CHB-MIT 1.0.0)")
+    provenance = check_provenance(edf_files)
+    if any(p["physionet"] == "MISMATCH" for p in provenance.values()):
+        print("BLOCKED: a recording differs from the published CHB-MIT file.")
         return 2
 
-    montages = [
-        ("22", common22),
-        ("5", sel["top_5"]),
-        ("4", sel["top_4"]),
-    ]
+    channels22 = ds.common_channels_across(edf_files)
+    if len(channels22) != 22:
+        print(f"Expected 22 bipolar derivations, found {len(channels22)}.")
+        return 2
+    folds = ds.build_evaluation_folds(edf_files)
 
-    rows = []
-    error_analysis = {}
-
-    for config_id, channels in montages:
-        if len(channels) < 2:
-            print_blocker(
-                f"Configuration {config_id} has only {len(channels)} "
-                "channels; cannot train. Stop."
-            )
-            return 2
-        row = run_configuration(config_id, len(channels), channels, split, args)
-        rows.append(row)
-        cm = row["confusion_matrix"]
-        error_analysis[config_id] = {
-            "configuration": config_id,
-            "channels": row["channels"],
-            "tn": cm["tn"], "fp": cm["fp"], "fn": cm["fn"], "tp": cm["tp"],
-            "note": "Observed classifier errors on the untouched test set; "
-                    "no clinical interpretation is claimed.",
+    montages = {}
+    for fold in folds:
+        selection = ds.load_selected_channels(
+            results_dir / fold["name"] / "selected_channels.json",
+            training_files=fold["train"],
+        )
+        if selection is None:
+            print(f"BLOCKED: no valid channel selection for {fold['name']}. "
+                  "Run scripts/select_electrodes.py first.")
+            return 3
+        montages[fold["name"]] = {
+            "22": channels22, "5": selection["top_5"], "4": selection["top_4"],
         }
-        del row
-        gc.collect()
 
-    # ---- Aggregate real outputs -------------------------------------------------
-    comparison_path = ev.save_comparison_csv(rows)
-    error_path = ev.save_error_analysis(error_analysis)
-    comparison_plot = ev.plot_channel_comparison(
-        rows, config.PLOTS_DIR / "channel_comparison.png"
-    )
+    started = datetime.now(timezone.utc)
+    results = {"22": {}, "5": {}, "4": {}}
+    for fold in folds:
+        fold_dir = results_dir / fold["name"]
+        for config_id, channels in montages[fold["name"]].items():
+            print(f"\n=== {fold['name']} | {config_id} channels: {channels}",
+                  flush=True)
+            clock = time.perf_counter()
+            path, curve = train_configuration(fold, channels, args, {
+                "recordings": [f.name for f in fold["train"]],
+                "held_out": [fold["test"].name]
+                + [f.name for f in fold["background_test"]],
+                "epochs": args.epochs, "batch_size": args.batch_size,
+                "seed": ds.RANDOM_SEED,
+                "trained_at_utc": datetime.now(timezone.utc).isoformat(),
+            })
+            ev.plot_training_curve(
+                curve, fold_dir / f"training_curve_{config_id}.png",
+                title=f"{config_id} channels, trained on "
+                      f"{fold['train'][0].stem}" + ("+" if len(fold["train"]) > 1 else ""),
+            )
 
-    montage_payload = {
-        "22": {"channels": list(montages[0][1]),
-               "source": "structural common montage across compatible recordings"},
-        "5": {"channels": list(montages[1][1]),
-              "source": "Phase 4 selected_channels.json top_5 (training data only)"},
-        "4": {"channels": list(montages[2][1]),
-              "source": "Phase 4 selected_channels.json top_4 (training data only)"},
-    }
-    payload = ds.build_experiment_config(
-        dataset_files=list(compat),
-        split=split,
-        montages=montage_payload,
-        preprocessing={
-            "low_freq_hz": ds.LOW_FREQ,
-            "high_freq_hz": ds.HIGH_FREQ,
-            "notch_hz": ds.NOTCH_FREQ,
-            "normalization": "per-channel z-score (training statistics only)",
-            "window_seconds": ds.WINDOW_SECONDS,
-            "overlap_seconds": ds.OVERLAP_SECONDS,
+            # Evaluate the bundle exactly as the backend will load it.
+            model, meta = inf.load_bundle(path.parent, config_id)
+            recordings = evaluate_fold(
+                lambda raw: inf.predict_recording(
+                    model, raw, meta["channels"], meta["mean"], meta["std"],
+                    meta["preprocessing"]["sfreq_hz"],
+                ),
+                fold, meta["threshold"],
+                fold_dir / f"predictions_{config_id}.csv",
+            )
+            results[config_id][fold["name"]] = recordings
+            ev.plot_confusion_matrix(
+                recordings[fold["test"].name],
+                f"{config_id} channels - held-out {fold['test'].stem}",
+                fold_dir / f"confusion_matrix_{config_id}.png",
+            )
+            for name, m in recordings.items():
+                print(f"  {name}: cm={m['confusion_matrix']} "
+                      f"seizures={m['seizures_detected']}/{m['seizures_total']} "
+                      f"FA/h={m['false_alarms_per_hour']:.2f} "
+                      f"AUC={m['roc_auc']} AP={m['average_precision']}")
+            print(f"  elapsed {time.perf_counter() - clock:.0f} s", flush=True)
+
+    print("\nPOOLED HELD-OUT SEIZURE RECORDINGS")
+    save_summary(results, folds)
+    inf.set_deployed_fold(folds[0]["name"])
+
+    import tensorflow as tf
+    ds.save_experiment_config({
+        "task": "seizure detection (ictal vs background windows); "
+                "NOT early seizure prediction",
+        "started_utc": started.isoformat(),
+        "finished_utc": datetime.now(timezone.utc).isoformat(),
+        "data": provenance,
+        "folds": [{
+            "name": f["name"],
+            "train": [p.name for p in f["train"]],
+            "test": f["test"].name,
+            "background_test": [p.name for p in f["background_test"]],
+            "montages": montages[f["name"]],
+        } for f in folds],
+        "seizures": {k: list(map(list, v)) for k, v in folds[0]["seizures"].items()},
+        "deployed_fold": folds[0]["name"],
+        "validation_set": None,
+        "preprocessing": ds.preprocessing_config(256.0),
+        "training": {
+            "epochs": args.epochs, "batch_size": args.batch_size,
+            "optimizer": "Adam(1e-3)", "loss": "binary_crossentropy",
+            "class_weights": "balanced, training labels, passed to fit()",
+            "shuffle": "every epoch", "seed": ds.RANDOM_SEED,
+            "seizure_stride_seconds": ds.TRAIN_SEIZURE_STRIDE_SECONDS,
+            "max_windows_per_recording": ds.MAX_WINDOWS_PER_FILE,
         },
-        training={
-            "optimizer": "Adam",
-            "learning_rate": tr.LEARNING_RATE,
-            "epochs_limit": args.epochs,
-            "batch_size": args.batch_size,
-            "loss": "binary_crossentropy",
-            "callbacks": f"EarlyStopping(patience={EARLY_STOP_PATIENCE}, "
-                         "restore_best_weights=True) + ModelCheckpoint(best)",
-            "class_weights": "balanced, computed from training labels only",
-            "seed": ds.RANDOM_SEED,
-        },
-        threshold=ev.DEFAULT_THRESHOLD,
-        seed=ds.RANDOM_SEED,
-    )
-    experiment_config_path = ds.save_experiment_config(payload)
-
-    print()
-    print("=" * 60)
-    print("RESULTS RECORDED")
-    print(f"  comparison.csv        : {comparison_path}")
-    print(f"  error_analysis.json   : {error_path}")
-    print(f"  experiment_config.json: {experiment_config_path}")
-    print(f"  channel_comparison.png: {comparison_plot}")
-
-    print()
-    print("EXPERIMENT SUMMARY (test set, threshold=0.5)")
-    for row in rows:
-        print(f"  {row['configuration']:>2} ch: acc={row['accuracy']} "
-              f"prec={row['precision']} rec={row['recall']} "
-              f"spec={row['specificity']} f1={row['f1']} "
-              f"auc={row['roc_auc']} n={row['test_samples']}")
+        "threshold": ev.DEFAULT_THRESHOLD,
+        "labels": "CHB-MIT summary seizure intervals; unannotated periods "
+                  "used as background are weak labels",
+        "generalization": "one subject; no subject-independent claim",
+        "software": {"python": platform.python_version(),
+                     "tensorflow": tf.__version__, "numpy": np.__version__},
+    })
+    print(f"\nRESULTS RECORDED in {results_dir}")
     return 0
 
 

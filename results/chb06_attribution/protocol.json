@@ -1,0 +1,216 @@
+{
+  "task": "seizure detection (not early prediction)",
+  "conditions": {
+    "C1": {
+      "diversity": "single",
+      "windows": 840,
+      "steps": 1050
+    },
+    "C2": {
+      "diversity": "single",
+      "windows": 840,
+      "steps": 3150
+    },
+    "C3": {
+      "diversity": "single",
+      "windows": 2520,
+      "steps": 1050
+    },
+    "C4": {
+      "diversity": "single",
+      "windows": 2520,
+      "steps": 3150
+    },
+    "C5": {
+      "diversity": "multi",
+      "windows": 840,
+      "steps": 1050
+    },
+    "C6": {
+      "diversity": "multi",
+      "windows": 840,
+      "steps": 3150
+    },
+    "C7": {
+      "diversity": "multi",
+      "windows": 2520,
+      "steps": 1050
+    },
+    "C8": {
+      "diversity": "multi",
+      "windows": 2520,
+      "steps": 3150
+    }
+  },
+  "training_sets": {
+    "single_chb06_01": {
+      "diversity": "single",
+      "train": [
+        "chb06_01.edf"
+      ],
+      "folds": [
+        "val_chb06_04",
+        "val_chb06_09",
+        "val_chb06_10"
+      ],
+      "validation": [
+        "chb06_04.edf",
+        "chb06_03.edf",
+        "chb06_09.edf",
+        "chb06_05.edf",
+        "chb06_10.edf",
+        "chb06_06.edf"
+      ]
+    },
+    "single_chb06_04": {
+      "diversity": "single",
+      "train": [
+        "chb06_04.edf"
+      ],
+      "folds": [
+        "val_chb06_01",
+        "val_chb06_09",
+        "val_chb06_10"
+      ],
+      "validation": [
+        "chb06_01.edf",
+        "chb06_02.edf",
+        "chb06_07.edf",
+        "chb06_09.edf",
+        "chb06_05.edf",
+        "chb06_10.edf",
+        "chb06_06.edf"
+      ]
+    },
+    "multi_val_chb06_01": {
+      "diversity": "multi",
+      "folds": [
+        "val_chb06_01"
+      ],
+      "train": [
+        "chb06_03.edf",
+        "chb06_04.edf",
+        "chb06_05.edf",
+        "chb06_06.edf",
+        "chb06_09.edf",
+        "chb06_10.edf"
+      ],
+      "validation": [
+        "chb06_01.edf",
+        "chb06_02.edf",
+        "chb06_07.edf"
+      ]
+    },
+    "multi_val_chb06_04": {
+      "diversity": "multi",
+      "folds": [
+        "val_chb06_04"
+      ],
+      "train": [
+        "chb06_01.edf",
+        "chb06_02.edf",
+        "chb06_05.edf",
+        "chb06_06.edf",
+        "chb06_07.edf",
+        "chb06_09.edf",
+        "chb06_10.edf"
+      ],
+      "validation": [
+        "chb06_04.edf",
+        "chb06_03.edf"
+      ]
+    },
+    "multi_val_chb06_09": {
+      "diversity": "multi",
+      "folds": [
+        "val_chb06_09"
+      ],
+      "train": [
+        "chb06_01.edf",
+        "chb06_02.edf",
+        "chb06_03.edf",
+        "chb06_04.edf",
+        "chb06_06.edf",
+        "chb06_07.edf",
+        "chb06_10.edf"
+      ],
+      "validation": [
+        "chb06_09.edf",
+        "chb06_05.edf"
+      ]
+    },
+    "multi_val_chb06_10": {
+      "diversity": "multi",
+      "folds": [
+        "val_chb06_10"
+      ],
+      "train": [
+        "chb06_01.edf",
+        "chb06_02.edf",
+        "chb06_03.edf",
+        "chb06_04.edf",
+        "chb06_05.edf",
+        "chb06_07.edf",
+        "chb06_09.edf"
+      ],
+      "validation": [
+        "chb06_10.edf",
+        "chb06_06.edf"
+      ]
+    }
+  },
+  "seizure_windows": {
+    "840": 14,
+    "2520": 42
+  },
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "batch_size": 8,
+  "checkpoints_in_steps": [
+    1050,
+    3150
+  ],
+  "optimizer": "Adam, constant learning rate 0.001",
+  "threshold": 0.5,
+  "channels": [
+    "FP1-F7",
+    "F7-T7",
+    "T7-P7",
+    "P7-O1",
+    "FP1-F3",
+    "F3-C3",
+    "C3-P3",
+    "P3-O1",
+    "FP2-F4",
+    "F4-C4",
+    "C4-P4",
+    "P4-O2",
+    "FP2-F8",
+    "F8-T8",
+    "T8-P8",
+    "P8-O2",
+    "FZ-CZ",
+    "CZ-PZ",
+    "P7-T7",
+    "T7-FT9",
+    "FT9-FT10",
+    "FT10-T8"
+  ],
+  "preprocessing": {
+    "sfreq_hz": 256.0,
+    "filter": "4th-order Butterworth band-pass, zero-phase (sosfiltfilt)",
+    "low_freq_hz": 0.5,
+    "high_freq_hz": 40.0,
+    "notch_hz": null,
+    "chunk_seconds": 60.0,
+    "filter_context_seconds": 5.0,
+    "window_seconds": 10.0,
+    "overlap_seconds": 5.0,
+    "normalization": "per-channel z-score, training statistics only"
+  },
+  "normalization": "mean/std of all samples of the model's own training recordings; saved with the model",
+  "sampling": "without replacement; new draw per seed; 840 windows are a subset of the 2,520"
+}

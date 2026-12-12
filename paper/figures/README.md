@@ -1,5 +1,12 @@
 # Figures Directory — NeuroSelect Paper
 
+> **Outdated draft.** This file was written before any experiment on real EEG and describes an
+> earlier design. Since then, a seizure **detection** experiment has been run on CHB-MIT chb06.
+> The project does not perform early seizure prediction. Where this file disagrees with
+> [README.md](../../README.md) or [results/FINAL_STATUS.md](../../results/FINAL_STATUS.md), those are
+> correct: in particular on the dataset, the results, the filter (Butterworth, no notch), the
+> evaluation folds and the absence of a validation set.
+
 No figure files exist in this directory and none exist anywhere in the repository, because
 no experiment has been run. Figures will be generated only by the real pipeline runs and no
 synthetic figures were, or will be, produced.

@@ -1,0 +1,149 @@
+{
+  "task": "seizure detection (not early prediction)",
+  "channels": [
+    "FP1-F7",
+    "F7-T7",
+    "T7-P7",
+    "P7-O1",
+    "FP1-F3",
+    "F3-C3",
+    "C3-P3",
+    "P3-O1",
+    "FP2-F4",
+    "F4-C4",
+    "C4-P4",
+    "P4-O2",
+    "FP2-F8",
+    "F8-T8",
+    "T8-P8",
+    "P8-O2",
+    "FZ-CZ",
+    "CZ-PZ",
+    "P7-T7",
+    "T7-FT9",
+    "FT9-FT10",
+    "FT10-T8"
+  ],
+  "mean": [
+    -5.7308613160842795e-09,
+    5.129896372152002e-09,
+    -5.129182217232712e-09,
+    -7.658885409860052e-10,
+    -6.2257786315223604e-09,
+    -8.586433723428566e-11,
+    -1.0225829390870448e-10,
+    -8.991697529014973e-11,
+    -2.7640633578131964e-10,
+    -2.8226622039757745e-10,
+    -4.612174426354938e-09,
+    -1.4822048366317635e-09,
+    -4.748510214220955e-09,
+    4.286419416303318e-09,
+    1.4778343168399173e-11,
+    -6.212542917473112e-09,
+    -5.552588494799937e-10,
+    3.549750639545836e-10,
+    5.1291822172303104e-09,
+    -5.193544396806243e-09,
+    5.634105463360352e-10,
+    5.380892324149227e-09
+  ],
+  "std": [
+    8.66924995638975e-05,
+    9.898738718982376e-05,
+    8.405300673490668e-05,
+    8.360014868309963e-05,
+    0.00011225754875529066,
+    0.00010094977580150705,
+    8.699145760877201e-05,
+    9.611605178201658e-05,
+    8.460192393358823e-05,
+    9.260432535379371e-05,
+    0.00011101797277133024,
+    9.753793905070509e-05,
+    8.507201266293632e-05,
+    8.798709038292365e-05,
+    7.347235913734599e-05,
+    9.848560471557844e-05,
+    0.00010312551276928667,
+    9.819752327388127e-05,
+    8.405300673490661e-05,
+    0.00010151678139800282,
+    6.152109428788183e-05,
+    8.799025767397507e-05
+  ],
+  "preprocessing": {
+    "sfreq_hz": 256.0,
+    "filter": "4th-order Butterworth band-pass, zero-phase (sosfiltfilt)",
+    "low_freq_hz": 0.5,
+    "high_freq_hz": 40.0,
+    "notch_hz": null,
+    "chunk_seconds": 60.0,
+    "filter_context_seconds": 5.0,
+    "window_seconds": 10.0,
+    "overlap_seconds": 5.0,
+    "normalization": "per-channel z-score, training statistics only"
+  },
+  "threshold": 0.5,
+  "training": {
+    "recordings": [
+      "chb06_03.edf",
+      "chb06_04.edf",
+      "chb06_05.edf",
+      "chb06_06.edf",
+      "chb06_09.edf",
+      "chb06_10.edf"
+    ],
+    "held_out": [
+      "chb06_01.edf",
+      "chb06_02.edf",
+      "chb06_07.edf"
+    ],
+    "epochs": 10,
+    "batch_size": 8,
+    "seed": 42,
+    "windows": [
+      {
+        "file": "chb06_03.edf",
+        "seizure_events": 0,
+        "seizure_windows": 0,
+        "background_windows": 500
+      },
+      {
+        "file": "chb06_04.edf",
+        "seizure_events": 2,
+        "seizure_windows": 42,
+        "background_windows": 458
+      },
+      {
+        "file": "chb06_05.edf",
+        "seizure_events": 0,
+        "seizure_windows": 0,
+        "background_windows": 500
+      },
+      {
+        "file": "chb06_06.edf",
+        "seizure_events": 0,
+        "seizure_windows": 0,
+        "background_windows": 500
+      },
+      {
+        "file": "chb06_09.edf",
+        "seizure_events": 1,
+        "seizure_windows": 17,
+        "background_windows": 483
+      },
+      {
+        "file": "chb06_10.edf",
+        "seizure_events": 1,
+        "seizure_windows": 13,
+        "background_windows": 487
+      }
+    ],
+    "class_weights": {
+      "0": 0.5122950819672131,
+      "1": 20.833333333333332
+    }
+  },
+  "model_sha256": "a6753154008132f6f65964e7ba06ec0224f57f4c5b63405652dd18f62ab3edf6"
+}

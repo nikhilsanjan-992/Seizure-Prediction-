@@ -453,14 +453,18 @@ def segment_eeg(
 # EDF annotation handling
 # ---------------------------------------------------------------------------
 
+# Checked in this order; the first match wins. "non-seizure" and "interictal"
+# contain "seiz" and "ictal", so they must be tested before the seizure
+# patterns. Preictal/postictal text is neither class and stays "unknown".
 DEFAULT_ANNOTATION_LABELS: dict[str, tuple[str, ...]] = {
-    "seizure": (r"\bsz\d*\b", r"seiz", r"ictal"),
+    "unknown": (r"pre.?ictal", r"post.?ictal", r"abnormal"),
     "background": (
         r"background",
-        r"non.?seizure",
-        r"interictal",
-        r"normal",
+        r"non.?seiz",
+        r"inter.?ictal",
+        r"\bnormal\b",
     ),
+    "seizure": (r"\bsz\d*\b", r"seiz", r"ictal"),
 }
 
 
@@ -483,18 +487,16 @@ def label_event_regions(raw):
         description = str(annotations.description[index])
         text = description.lower()
 
-        hits: list[str] = []
+        label = next(
+            (
+                name
+                for name, patterns in DEFAULT_ANNOTATION_LABELS.items()
+                if any(re.search(pattern, text) for pattern in patterns)
+            ),
+            "unknown",
+        )
 
-        for label, patterns in DEFAULT_ANNOTATION_LABELS.items():
-            if any(re.search(pattern, text) for pattern in patterns):
-                hits.append(label)
-
-        if "seizure" in hits:
-            label = "seizure"
-        elif "background" in hits:
-            label = "background"
-        else:
-            label = "unknown"
+        if label == "unknown":
             unmapped.add(description)
 
         regions.append(

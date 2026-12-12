@@ -1,0 +1,179 @@
+{
+  "task": "seizure detection (ictal vs background windows); NOT early seizure prediction",
+  "started_utc": "2026-12-12T10:47:16.085961+00:00",
+  "finished_utc": "2026-12-12T11:19:03.093303+00:00",
+  "data": {
+    "chb06_01.edf": {
+      "sha256": "ce4499133ba1353546591eb6f47909f04f1670d61bfee8bcd7de56b9f648b5da",
+      "physionet": "VERIFIED"
+    },
+    "chb06_02.edf": {
+      "sha256": "72bc993bbc64fd67908c23a2250f709ca4a108820096edc3f6329189ca0d7287",
+      "physionet": "VERIFIED"
+    },
+    "chb06_04.edf": {
+      "sha256": "ce36a3a504a72538df227d1467fec9c2c02a2076542370fa5d49c08ef9c74f95",
+      "physionet": "VERIFIED"
+    }
+  },
+  "folds": [
+    {
+      "name": "test_chb06_04",
+      "train": [
+        "chb06_01.edf"
+      ],
+      "test": "chb06_04.edf",
+      "background_test": [
+        "chb06_02.edf"
+      ],
+      "montages": {
+        "22": [
+          "FP1-F7",
+          "F7-T7",
+          "T7-P7",
+          "P7-O1",
+          "FP1-F3",
+          "F3-C3",
+          "C3-P3",
+          "P3-O1",
+          "FP2-F4",
+          "F4-C4",
+          "C4-P4",
+          "P4-O2",
+          "FP2-F8",
+          "F8-T8",
+          "T8-P8",
+          "P8-O2",
+          "FZ-CZ",
+          "CZ-PZ",
+          "P7-T7",
+          "T7-FT9",
+          "FT9-FT10",
+          "FT10-T8"
+        ],
+        "5": [
+          "F3-C3",
+          "FZ-CZ",
+          "FT9-FT10",
+          "F4-C4",
+          "CZ-PZ"
+        ],
+        "4": [
+          "F3-C3",
+          "FZ-CZ",
+          "FT9-FT10",
+          "F4-C4"
+        ]
+      }
+    },
+    {
+      "name": "test_chb06_01",
+      "train": [
+        "chb06_04.edf"
+      ],
+      "test": "chb06_01.edf",
+      "background_test": [
+        "chb06_02.edf"
+      ],
+      "montages": {
+        "22": [
+          "FP1-F7",
+          "F7-T7",
+          "T7-P7",
+          "P7-O1",
+          "FP1-F3",
+          "F3-C3",
+          "C3-P3",
+          "P3-O1",
+          "FP2-F4",
+          "F4-C4",
+          "C4-P4",
+          "P4-O2",
+          "FP2-F8",
+          "F8-T8",
+          "T8-P8",
+          "P8-O2",
+          "FZ-CZ",
+          "CZ-PZ",
+          "P7-T7",
+          "T7-FT9",
+          "FT9-FT10",
+          "FT10-T8"
+        ],
+        "5": [
+          "FP2-F8",
+          "C3-P3",
+          "P4-O2",
+          "P7-O1",
+          "P3-O1"
+        ],
+        "4": [
+          "FP2-F8",
+          "C3-P3",
+          "P4-O2",
+          "P7-O1"
+        ]
+      }
+    }
+  ],
+  "seizures": {
+    "chb06_01.edf": [
+      [
+        1724.0,
+        1738.0
+      ],
+      [
+        7461.0,
+        7476.0
+      ],
+      [
+        13525.0,
+        13540.0
+      ]
+    ],
+    "chb06_02.edf": [],
+    "chb06_04.edf": [
+      [
+        327.0,
+        347.0
+      ],
+      [
+        6211.0,
+        6231.0
+      ]
+    ]
+  },
+  "deployed_fold": "test_chb06_04",
+  "validation_set": null,
+  "preprocessing": {
+    "sfreq_hz": 256.0,
+    "filter": "4th-order Butterworth band-pass, zero-phase (sosfiltfilt)",
+    "low_freq_hz": 0.5,
+    "high_freq_hz": 40.0,
+    "notch_hz": null,
+    "chunk_seconds": 60.0,
+    "filter_context_seconds": 5.0,
+    "window_seconds": 10.0,
+    "overlap_seconds": 5.0,
+    "normalization": "per-channel z-score, training statistics only"
+  },
+  "training": {
+    "epochs": 10,
+    "batch_size": 8,
+    "optimizer": "Adam(1e-3)",
+    "loss": "binary_crossentropy",
+    "class_weights": "balanced, training labels, passed to fit()",
+    "shuffle": "every epoch",
+    "seed": 42,
+    "seizure_stride_seconds": 1.0,
+    "max_windows_per_recording": 1000
+  },
+  "threshold": 0.5,
+  "labels": "CHB-MIT summary seizure intervals; unannotated periods used as background are weak labels",
+  "generalization": "one subject; no subject-independent claim",
+  "software": {
+    "python": "3.12.10",
+    "tensorflow": "2.22.0",
+    "numpy": "2.5.5"
+  }
+}

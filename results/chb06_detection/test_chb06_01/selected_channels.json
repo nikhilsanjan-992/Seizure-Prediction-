@@ -1,0 +1,62 @@
+{
+  "top_5": [
+    "FP2-F8",
+    "C3-P3",
+    "P4-O2",
+    "P7-O1",
+    "P3-O1"
+  ],
+  "top_4": [
+    "FP2-F8",
+    "C3-P3",
+    "P4-O2",
+    "P7-O1"
+  ],
+  "method": "Mean ANOVA F-statistic across per-channel time-domain and frequency-domain features, calculated using labeled training windows only. Scores are normalized by the maximum channel score.",
+  "candidate_channels": [
+    "FP2-F8",
+    "C3-P3",
+    "P4-O2",
+    "P7-O1",
+    "P3-O1",
+    "C4-P4",
+    "F8-T8",
+    "FP1-F7",
+    "P8-O2",
+    "F3-C3",
+    "FP1-F3",
+    "P7-T7",
+    "T7-P7",
+    "F4-C4",
+    "FP2-F4",
+    "T7-FT9",
+    "T8-P8",
+    "F7-T7",
+    "FT9-FT10",
+    "FZ-CZ",
+    "FT10-T8",
+    "CZ-PZ"
+  ],
+  "random_seed": 42,
+  "selection_scope": "training recordings only",
+  "training_recording_names": [
+    "chb06_04.edf"
+  ],
+  "training_windows": {
+    "seizure": 42,
+    "background": 958,
+    "sfreq": 256.0,
+    "recordings": [
+      {
+        "file": "chb06_04.edf",
+        "seizure_events": 2,
+        "seizure_windows": 42,
+        "background_windows": 958
+      }
+    ]
+  },
+  "unannotated_as_background": true,
+  "polarity_duplicates_skipped": "P7-T7 / T7-P7",
+  "max_channel_mean_f": 38.86671866889239,
+  "degenerate": false
+}

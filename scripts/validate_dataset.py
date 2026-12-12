@@ -36,7 +36,8 @@ for filename in np.unique(metadata[:, 0]):
     print("Non-seizure windows:", np.sum(y[mask] == 0))
 
 assert X.shape[0] == y.shape[0] == metadata.shape[0]
-assert X.shape[1:] == (23, 2560)
+# 23 EDF channels minus the duplicated T8-P8 = 22 unique derivations.
+assert X.shape[1:] == (22, 2560)
 assert np.isfinite(X).all()
 assert np.isin(y, [0, 1]).all()
 
