@@ -152,6 +152,7 @@ def train_cnn_bilstm(
     patience: int = EARLY_STOP_PATIENCE,
     model_name: str | None = None,
     out_dir: str | Path = MODEL_DIR,
+    seed: int = RANDOM_SEED,
 ):
     """Create, compile and fit a CNN-BiLSTM model (explicit call required).
 
@@ -163,6 +164,8 @@ def train_cnn_bilstm(
     the model trains for exactly ``epochs`` epochs and no checkpoint is written
     (early stopping on training loss would only reward overfitting). With
     validation data the best checkpoint is written to ``out_dir``.
+
+    ``seed`` fixes the first weights, the dropout and the order of the windows.
     """
     from model import validate_model_arrays
 
@@ -171,15 +174,17 @@ def train_cnn_bilstm(
         validate_model_arrays(X_val, y_val, num_channels, timesteps)
 
     name = model_name or f"cnn_bilstm_{num_channels}"
-    set_training_seed()
+    set_training_seed(seed)
 
     model = compile_model(
-        build_cnn_bilstm(num_channels=num_channels, timesteps=timesteps)
+        build_cnn_bilstm(
+            num_channels=num_channels, timesteps=timesteps, seed=seed
+        )
     )
     class_weight = compute_class_weights(y_train)
 
     train_ds = build_dataset(
-        X_train, y_train, batch_size=batch_size, shuffle=True
+        X_train, y_train, batch_size=batch_size, shuffle=True, seed=seed
     )
     fit_options = {}
     if X_val is not None:
