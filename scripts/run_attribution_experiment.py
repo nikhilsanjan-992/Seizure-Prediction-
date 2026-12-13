@@ -46,6 +46,7 @@ import evaluate as ev  # noqa: E402
 import inference as inf  # noqa: E402
 
 NAME = "chb06_attribution"
+NOT_EARLIER = {NAME, "chb06_channels"}   # this experiment and the later one
 RESULTS = config.RESULTS_DIR / NAME
 MODELS = config.MODEL_DIR / NAME
 
@@ -93,7 +94,7 @@ def existing_outputs() -> dict[str, str]:
     files = [
         p for root in (config.MODEL_DIR, config.RESULTS_DIR)
         for p in sorted(root.rglob("*"))
-        if p.is_file() and p.suffix != ".md" and NAME not in p.parts
+        if p.is_file() and p.suffix != ".md" and not NOT_EARLIER & set(p.parts)
     ]
     return {p.relative_to(PROJECT_ROOT).as_posix(): inf.sha256_file(p)
             for p in files}

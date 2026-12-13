@@ -1,0 +1,123 @@
+{
+  "task": "seizure detection (not early prediction)",
+  "channel_counts": [
+    22,
+    5,
+    4
+  ],
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "folds": {
+    "val_chb06_01": {
+      "train": [
+        "chb06_03.edf",
+        "chb06_04.edf",
+        "chb06_05.edf",
+        "chb06_06.edf",
+        "chb06_09.edf",
+        "chb06_10.edf"
+      ],
+      "held_out": [
+        "chb06_01.edf",
+        "chb06_02.edf",
+        "chb06_07.edf"
+      ]
+    },
+    "val_chb06_04": {
+      "train": [
+        "chb06_01.edf",
+        "chb06_02.edf",
+        "chb06_05.edf",
+        "chb06_06.edf",
+        "chb06_07.edf",
+        "chb06_09.edf",
+        "chb06_10.edf"
+      ],
+      "held_out": [
+        "chb06_04.edf",
+        "chb06_03.edf"
+      ]
+    },
+    "val_chb06_09": {
+      "train": [
+        "chb06_01.edf",
+        "chb06_02.edf",
+        "chb06_03.edf",
+        "chb06_04.edf",
+        "chb06_06.edf",
+        "chb06_07.edf",
+        "chb06_10.edf"
+      ],
+      "held_out": [
+        "chb06_09.edf",
+        "chb06_05.edf"
+      ]
+    },
+    "val_chb06_10": {
+      "train": [
+        "chb06_01.edf",
+        "chb06_02.edf",
+        "chb06_03.edf",
+        "chb06_04.edf",
+        "chb06_05.edf",
+        "chb06_07.edf",
+        "chb06_09.edf"
+      ],
+      "held_out": [
+        "chb06_10.edf",
+        "chb06_06.edf"
+      ]
+    }
+  },
+  "channel_selection": "Mean ANOVA F-statistic across per-channel time-domain and frequency-domain features, calculated using labeled training windows only. Scores are normalized by the maximum channel score.",
+  "selection_windows": "exactly the fold's training windows",
+  "training_windows_per_recording": 500,
+  "training_window_sampling_seed": 42,
+  "epochs": 10,
+  "batch_size": 8,
+  "optimizer": "Adam, constant learning rate 0.001",
+  "class_weights": "balanced, from the fold's training labels",
+  "threshold": 0.5,
+  "channels": [
+    "FP1-F7",
+    "F7-T7",
+    "T7-P7",
+    "P7-O1",
+    "FP1-F3",
+    "F3-C3",
+    "C3-P3",
+    "P3-O1",
+    "FP2-F4",
+    "F4-C4",
+    "C4-P4",
+    "P4-O2",
+    "FP2-F8",
+    "F8-T8",
+    "T8-P8",
+    "P8-O2",
+    "FZ-CZ",
+    "CZ-PZ",
+    "P7-T7",
+    "T7-FT9",
+    "FT9-FT10",
+    "FT10-T8"
+  ],
+  "preprocessing": {
+    "sfreq_hz": 256.0,
+    "filter": "4th-order Butterworth band-pass, zero-phase (sosfiltfilt)",
+    "low_freq_hz": 0.5,
+    "high_freq_hz": 40.0,
+    "notch_hz": null,
+    "chunk_seconds": 60.0,
+    "filter_context_seconds": 5.0,
+    "window_seconds": 10.0,
+    "overlap_seconds": 5.0,
+    "normalization": "per-channel z-score, training statistics only"
+  },
+  "primary_metric": "mean ROC-AUC over the recordings with seizures",
+  "maintenance_margin": 0.05,
+  "maintenance_margin_status": "provisional, subject to supervisor approval"
+}
