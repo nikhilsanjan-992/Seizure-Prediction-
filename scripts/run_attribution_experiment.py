@@ -20,6 +20,7 @@ models and results are hashed by plan and verified by train and analyze.
 
 import argparse
 import csv
+import hashlib
 import itertools
 import json
 import os
@@ -57,6 +58,7 @@ WINDOWS = {840: 14, 2520: 42}   # unique training windows: seizure windows
 STEPS = (1050, 3150)            # both are saved by every training run
 SINGLE_SOURCES = ("chb06_01.edf", "chb06_04.edf")
 LOG_EVERY = 105
+TEXT_SUFFIXES = {".csv", ".json", ".txt"}   # Git may change their line endings
 
 # Checked before every job. See PROTOCOL.md for the measurements behind them.
 MIN_FREE_RAM_MB = 1500
@@ -97,9 +99,28 @@ def existing_outputs() -> dict[str, str]:
             for p in files}
 
 
+def matches_checksum(path: Path, digest: str) -> bool:
+    """True if the file has this SHA-256, whatever its line endings.
+
+    The outputs were hashed on Windows, where text files end lines with CRLF.
+    Git checks the same files out with LF on Linux and macOS, so a text file may
+    also match with all its lines ending in CRLF, or all in LF. Any other
+    difference fails, and other files (models, images) must match exactly.
+    """
+    if inf.sha256_file(path) == digest:
+        return True
+    if path.suffix not in TEXT_SUFFIXES:
+        return False
+    lf = path.read_bytes().replace(b"\r\n", b"\n")
+    return digest in {hashlib.sha256(data).hexdigest()
+                      for data in (lf, lf.replace(b"\n", b"\r\n"))}
+
+
 def verify_existing_outputs() -> int:
     before = json.loads((RESULTS / "existing_outputs.json").read_text("utf-8"))
-    if existing_outputs() != before:
+    if existing_outputs().keys() != before.keys() or not all(
+            matches_checksum(PROJECT_ROOT / name, digest)
+            for name, digest in before.items()):
         raise RuntimeError("An earlier model or result has changed.")
     return len(before)
 
@@ -370,8 +391,11 @@ def development_paths() -> dict[str, Path]:
 def plan() -> None:
     """Fix the windows and statistics of every model before training."""
     write_once(RESULTS / "protocol.json", json.dumps(protocol(), indent=2))
-    write_once(RESULTS / "existing_outputs.json",
-               json.dumps(existing_outputs(), indent=2))
+    if (RESULTS / "existing_outputs.json").is_file():
+        verify_existing_outputs()
+    else:
+        write_once(RESULTS / "existing_outputs.json",
+                   json.dumps(existing_outputs(), indent=2))
     paths = development_paths()
     sets = training_sets()
 
@@ -446,7 +470,7 @@ def is_complete(folder: Path) -> bool:
         if marker.is_file() else {"complete.json": None}
     for name, digest in files.items():
         path = folder / name
-        if not path.is_file() or inf.sha256_file(path) != digest:
+        if not path.is_file() or not matches_checksum(path, digest):
             raise RuntimeError(f"{path} is missing or damaged.")
     return True
 

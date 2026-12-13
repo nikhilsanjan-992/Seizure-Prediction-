@@ -4,6 +4,7 @@ No model is trained here. A stub replaces the CNN-BiLSTM where a training run
 is needed, and candidate windows are made-up start times.
 """
 
+import hashlib
 import itertools
 import json
 import subprocess
@@ -236,6 +237,68 @@ def test_damaged_or_existing_output_is_never_replaced(folders):
     stage = ae.staging_folder(ae.MODELS, JOB)
     with pytest.raises(FileExistsError):
         ae.commit(stage, ae.job_folder(ae.MODELS, JOB), {})
+
+
+# --- checksums on every platform --------------------------------------------
+WINDOWS_TEXT, LINUX_TEXT = b"a,b\r\n1,2\r\n", b"a,b\n1,2\n"
+
+
+@pytest.mark.parametrize("hashed", [WINDOWS_TEXT, LINUX_TEXT])
+def test_checksum_ignores_line_endings_but_not_content(tmp_path, hashed):
+    digest = hashlib.sha256(hashed).hexdigest()
+    path = tmp_path / "predictions.csv"
+    for content, expected in (
+            (WINDOWS_TEXT, True), (LINUX_TEXT, True),
+            (b"a,b\n1,3\n", False), (b"a,b\r\n1,3\r\n", False),
+            (b"a,b\n1,2", False), (b"a,b\n1,2 \n", False), (b"", False)):
+        path.write_bytes(content)
+        assert ae.matches_checksum(path, digest) is expected, content
+
+
+def test_binary_files_must_match_exactly(tmp_path):
+    path = tmp_path / "model.keras"
+    path.write_bytes(WINDOWS_TEXT)
+    digest = hashlib.sha256(WINDOWS_TEXT).hexdigest()
+    assert ae.matches_checksum(path, digest)
+    path.write_bytes(LINUX_TEXT)
+    assert not ae.matches_checksum(path, digest)
+
+
+def test_changed_added_or_missing_earlier_output_is_refused(monkeypatch, tmp_path):
+    models, results = tmp_path / "models", tmp_path / "results"
+    (results / ae.NAME).mkdir(parents=True)
+    models.mkdir()
+    monkeypatch.setattr(ae, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(ae, "RESULTS", results / ae.NAME)
+    monkeypatch.setattr(ae.config, "MODEL_DIR", models)
+    monkeypatch.setattr(ae.config, "RESULTS_DIR", results)
+    table = results / "old.csv"
+    table.write_bytes(WINDOWS_TEXT)
+    (results / ae.NAME / "existing_outputs.json").write_text(
+        json.dumps(ae.existing_outputs()))
+
+    table.write_bytes(LINUX_TEXT)              # same file in a Linux checkout
+    assert ae.verify_existing_outputs() == 1
+    (models / "new.json").write_text("{}")
+    with pytest.raises(RuntimeError, match="changed"):
+        ae.verify_existing_outputs()
+    (models / "new.json").unlink()
+    table.write_bytes(b"a,b\n1,3\n")
+    with pytest.raises(RuntimeError, match="changed"):
+        ae.verify_existing_outputs()
+    table.unlink()
+    with pytest.raises(RuntimeError, match="changed"):
+        ae.verify_existing_outputs()
+
+
+def test_saved_outputs_match_their_checksums():
+    """The real files in the repository: CRLF on Windows, LF on Linux (CI)."""
+    for root in (ae.MODELS, ae.RESULTS):
+        assert all(ae.is_complete(ae.job_folder(root, job)) for job in ae.jobs())
+    earlier = json.loads((ae.RESULTS / "existing_outputs.json").read_text("utf-8"))
+    changed = [name for name, digest in earlier.items()
+               if not ae.matches_checksum(ae.PROJECT_ROOT / name, digest)]
+    assert len(earlier) == 102 and not changed
 
 
 def test_planning_files_are_never_replaced(tmp_path):

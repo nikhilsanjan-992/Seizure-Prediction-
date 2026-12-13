@@ -1,6 +1,11 @@
 # Attribution experiment: protocol
 
-Date: 12 December 2026. Status: planned and dry-run checked. **Nothing has been trained.**
+Planned and dry-run checked on 12 December 2026, before any training. Status on 13 December 2026:
+**training and analysis completed** (36 runs, 72 models). The design and the rules below are unchanged
+since planning. See [Outcome](#outcome-added-after-the-analysis) at the end.
+
+**All results are development results.** The seven final test recordings have not been used, so there
+are no final-test results.
 
 **Question.** The CNN-BiLSTM improved when it was trained on 6-7 recordings instead of one. Was that
 due to more varied recordings, more training windows, or more training steps?
@@ -145,7 +150,8 @@ Measured in the dry run on 12 December 2026, 8 GB computer:
 | Expected time, at the speed of the previous training | 9-13 hours for three seeds |
 
 Each training run is its own process. Its output is renamed into place only when complete, with
-checksums. An interrupted training run is repeated from step 0, so both checkpoints always come from
+checksums; text files are compared without regard to line endings, so the checksums also hold on Linux
+and macOS. An interrupted training run is repeated from step 0, so both checkpoints always come from
 one run; finished runs are kept. Existing outputs are never replaced.
 
 ## Commands
@@ -153,6 +159,30 @@ one run; finished runs are kept. Existing outputs are never replaced.
 ```powershell
 python scripts/run_attribution_experiment.py plan      # done
 python scripts/run_attribution_experiment.py dry-run   # done
-python scripts/run_attribution_experiment.py train     # not run; repeat to resume
-python scripts/run_attribution_experiment.py analyze   # not run
+python scripts/run_attribution_experiment.py train     # done; repeat to resume
+python scripts/run_attribution_experiment.py analyze   # done
 ```
+
+## Outcome (added after the analysis)
+
+Added on 13 December 2026. It applies the rules above without changing them. These are **development
+results** on the nine development recordings (one subject, seven seizures), not final-test results.
+
+Change in mean ROC-AUC over all folds, from `effects.csv`:
+
+| Effect | Seed 42 | Seed 43 | Seed 44 | Mean | Folds with a gain | Result |
+|---|---:|---:|---:|---:|---:|---|
+| Total, C8 - C1 | +0.172 | +0.077 | -0.026 | +0.074 | 4 of 4 | not a gain in every seed |
+| Recording diversity | +0.046 | +0.005 | -0.075 | -0.008 | 1 of 4 | inconclusive |
+| Unique windows | +0.056 | +0.073 | +0.054 | +0.061 | 4 of 4 | clear contributor |
+| Training steps | +0.029 | -0.040 | +0.012 | +0.000 | 2 of 4 | inconclusive |
+
+- **First check: C8 did not clearly exceed C1.** The mean gain is positive, but seed 44 shows a loss.
+  The earlier gain was not clearly reproduced.
+- **Unique windows: clear contributor** under the wording rule. The same change also raised false
+  alarms by 47.8 per hour and time in alarm by 29.6 percentage points, with 4.9 more of the seven
+  seizures detected on average.
+- **Recording diversity and training steps: inconclusive.**
+
+C8 reached a mean ROC-AUC of 0.699 with 54.0 false alarms per hour. The complete tables are
+`summary.csv`, `effects.csv`, `metrics_by_condition.csv` and `metrics_by_recording.csv`.

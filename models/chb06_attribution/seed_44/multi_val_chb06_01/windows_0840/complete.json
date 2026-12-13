@@ -1,0 +1,13 @@
+{
+  "seed": 44,
+  "training_set": "multi_val_chb06_01",
+  "windows": 840,
+  "run_id": "3e660aa7c74e4b859379e3e2fc49da09",
+  "files": {
+    "history.json": "beb550241a74fa5b41e81f6b63be157c20f3fc544762fd76e69cead253208063",
+    "steps_1050/cnn_bilstm_22.json": "fb9d9a5ed1e0b23d82cf3f2b240afe0eafb554a5b103f493cfcb866d8a291387",
+    "steps_1050/cnn_bilstm_22.keras": "f5da499cc9a11874350aaba848d0100a15c5e879829c6a81c8772a662bf9e239",
+    "steps_3150/cnn_bilstm_22.json": "8a37bfdf21adeabb209491272d9ae20239189989a8fe89f4ebabc7947b54c62d",
+    "steps_3150/cnn_bilstm_22.keras": "9ad280f230a02e8f16d43ea7c6762fb1f346f3c404ce8ff0c7dbbde55b102ef9"
+  }
+}
