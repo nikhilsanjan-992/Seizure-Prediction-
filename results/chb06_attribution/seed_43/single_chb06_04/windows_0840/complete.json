@@ -1,0 +1,11 @@
+{
+  "seed": 43,
+  "training_set": "single_chb06_04",
+  "windows": 840,
+  "files": {
+    "steps_1050/metrics.json": "c388465a2f4e96131ab0a478a933c53ddb978c3e70017ca4b0a69ff1e472d65c",
+    "steps_1050/predictions.csv": "056181ed822b8372fb44d0810fa24949364bd7415472f6728add3514e23d7730",
+    "steps_3150/metrics.json": "2be8360a9d53f3cc443158f5c0ded6321d93a693f0c51d6dea554040ee4269eb",
+    "steps_3150/predictions.csv": "1721f35819a056d7a4b0eecabde5da2e7f39761f31227ca6d6c3e410ee5c7969"
+  }
+}
